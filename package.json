@@ -1,0 +1,17 @@
+{
+  "name": "rustdevice-dsh-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "RustDevice DSH bridge: exposes a local DeepSeek Harness web UI through the RustDevice 21122 hub",
+  "type": "module",
+  "bin": {
+    "rustdevice-dsh-bridge": "./src/bridge.mjs"
+  },
+  "scripts": {
+    "start": "node src/bridge.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,0 +1,28 @@
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.history/
+
+# Local configuration / secrets
+.env
+.env.*
+!.env.example
+*.log
+*.pid
+
+# Build / coverage / local runtime output
+dist/
+build/
+coverage/
+.cache/
+tmp/
+debug/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

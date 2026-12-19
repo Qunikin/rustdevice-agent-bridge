@@ -1,0 +1,530 @@
+#!/usr/bin/env node
+// RustDevice DSH bridge
+//
+// Connects outbound to the RustDevice 21122 hub as a `dsh` agent and relays the local DeepSeek
+// Harness web UI over that connection. It is deliberately dependency-free so a DSH host only needs
+// the Node runtime that DSH itself already requires.
+//
+// Auth model:
+// - DSH web requires a per-process launch token (printed by `dsh web` as `?token=...`). The launch
+//   URL is exchanged for a host/port-bound signed DSH cookie by this bridge.
+// - The bridge keeps that DSH cookie private and never forwards browser cookies to DSH.
+// - The controller reaches the UI through `<hub>/dsh/<device-id>/`; the hub protects that path with
+//   the shared hub token and its own relay cookie. Remote browser requests are then proxy-authenticated
+//   by the bridge, so the DSH launch token is not exposed to controllers.
+
+import { spawn } from 'node:child_process';
+import { basename } from 'node:path';
+import process from 'node:process';
+
+const VERSION = '0.1.0';
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+function usage() {
+  console.log(`rustdevice-dsh-bridge ${VERSION}
+
+Expose a local DeepSeek Harness web UI through a RustDevice 21122 hub.
+
+USAGE:
+  node src/bridge.mjs --hub <url> --token <hub-token> --device-id <id> [options]
+
+OPTIONS:
+  --hub <url>          Hub URL, e.g. http://192.168.1.10:21122 (required)
+  --token <secret>     Hub shared token (required unless the hub runs without a token)
+  --device-id <id>     Device ID registered on the hub (default: local hostname or DSH device)
+  --name <name>        Display name registered on the hub
+  --dsh-url <url>      Full DSH startup URL including ?token=... (printed by \`dsh web\`)
+  --dsh-token <token>  DSH launch token (with --dsh-origin, default http://127.0.0.1:3080)
+  --dsh-origin <url>   Local DSH origin when using --dsh-token (default http://127.0.0.1:3080)
+  --spawn-dsh          Start \`dsh web --no-open --host 127.0.0.1 --port 0\` and use its launch URL
+  --dsh-command <cmd>  DSH executable for --spawn-dsh (default: dsh)
+  -h, --help           Show this help
+
+The local DSH must be reachable by the bridge. With --spawn-dsh the bridge owns the DSH process and
+recreates it when the launch token is no longer valid. Without it, pass --dsh-url/--dsh-token; a
+DSH restart changes the token and requires restarting the bridge.
+`);
+}
+
+function parseArgs(argv) {
+  const args = { spawnDsh: false, dshOrigin: 'http://127.0.0.1:3080', dshCommand: 'dsh' };
+  for (let i = 0; i < argv.length; i += 1) {
+    const option = argv[i];
+    switch (option) {
+      case '-h':
+      case '--help':
+        usage();
+        process.exit(0);
+        break;
+      case '--hub':
+        args.hub = argv[++i];
+        break;
+      case '--token':
+        args.token = argv[++i];
+        break;
+      case '--device-id':
+        args.deviceId = argv[++i];
+        break;
+      case '--name':
+        args.name = argv[++i];
+        break;
+      case '--dsh-url':
+        args.dshUrl = argv[++i];
+        break;
+      case '--dsh-token':
+        args.dshToken = argv[++i];
+        break;
+      case '--dsh-origin':
+        args.dshOrigin = (argv[++i] ?? '').replace(/\/+$/, '');
+        break;
+      case '--spawn-dsh':
+        args.spawnDsh = true;
+        break;
+      case '--dsh-command':
+        args.dshCommand = argv[++i];
+        break;
+      default:
+        throw new Error(`unknown argument: ${option}`);
+    }
+  }
+  if (!args.hub) throw new Error('--hub is required');
+  if (!args.deviceId) {
+    args.deviceId = basename(process.env.HOSTNAME ?? 'rustdevice-dsh');
+  }
+  args.name ||= args.deviceId;
+  if (args.spawnDsh && (args.dshUrl || args.dshToken)) {
+    throw new Error('use either --spawn-dsh or --dsh-url/--dsh-token, not both');
+  }
+  if (!args.spawnDsh && !args.dshUrl && !args.dshToken) {
+    throw new Error('one of --spawn-dsh, --dsh-url or --dsh-token is required');
+  }
+  args.hub = args.hub.replace(/\/+$/, '');
+  return args;
+}
+
+function normalizeOrigin(raw) {
+  const url = new URL(raw);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`DSH origin must be http(s): ${raw}`);
+  }
+  return `${url.protocol}//${url.host}`;
+}
+
+class DshAuth {
+  constructor(args, spawner) {
+    this.args = args;
+    this.spawner = spawner;
+    this.origin = args.dshOrigin ? (args.dshOrigin || '').replace(/\/+$/, '') : '';
+    this.launchUrl = args.dshUrl ?? null;
+    this.cookie = null;
+    this.authGeneration = 0;
+  }
+
+  async launchInfo() {
+    if (this.spawner) {
+      const started = await this.spawner.ensureStarted();
+      return started;
+    }
+    if (this.args.dshUrl) {
+      return { launchUrl: this.args.dshUrl, origin: normalizeOrigin(this.args.dshUrl) };
+    }
+    if (this.args.dshToken) {
+      const origin = normalizeOrigin(this.args.dshOrigin);
+      return {
+        launchUrl: `${origin}/?token=${encodeURIComponent(this.args.dshToken)}`,
+        origin,
+      };
+    }
+    throw new Error('no DSH launch URL is available; pass --dsh-url, --dsh-token or --spawn-dsh');
+  }
+
+  async ensureCookie(force = false) {
+    if (this.cookie && !force) return this.cookie;
+    const info = await this.launchInfo();
+    if (this.origin !== info.origin || this.launchUrl !== info.launchUrl) {
+      this.origin = info.origin;
+      this.launchUrl = info.launchUrl;
+      this.cookie = null;
+    }
+    const generation = ++this.authGeneration;
+    const response = await fetch(info.launchUrl, {
+      redirect: 'manual',
+      headers: { accept: 'text/html' },
+    });
+    const setCookies = typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : [response.headers.get('set-cookie')].filter(Boolean);
+    const raw = setCookies.find((value) => value.startsWith('dsh-auth-'));
+    if (!raw) {
+      throw new Error(
+        `DSH did not issue a browser cookie (HTTP ${response.status}); check the launch URL/token`,
+      );
+    }
+    if (generation !== this.authGeneration) return this.cookie ?? raw.split(';')[0];
+    this.cookie = raw.split(';')[0];
+    console.log(`[bridge] DSH browser session established at ${this.origin}`);
+    return this.cookie;
+  }
+
+  async request(method, path, headers, body) {
+    let cookie = await this.ensureCookie();
+    let response = await this._fetch(method, path, headers, body, cookie);
+    if (response.status === 401) {
+      // The DSH process may have restarted; mint a fresh cookie once.
+      this.cookie = null;
+      cookie = await this.ensureCookie(true);
+      response = await this._fetch(method, path, headers, body, cookie);
+    }
+    const responseHeaders = [];
+    for (const [name, value] of response.headers) {
+      const lower = name.toLowerCase();
+      if (HOP_BY_HOP.has(lower) || lower === 'content-length' || lower === 'content-encoding' || lower === 'set-cookie') continue;
+      responseHeaders.push([name, value]);
+    }
+    const responseBody = Buffer.from(await response.arrayBuffer());
+    return {
+      status: response.status,
+      headers: responseHeaders,
+      body: responseBody.toString('base64'),
+    };
+  }
+
+  async _fetch(method, path, headers, body, cookie) {
+    const outgoing = new Headers();
+    for (const [name, value] of headers) {
+      const lower = name.toLowerCase();
+      if (HOP_BY_HOP.has(lower) || lower === 'host' || lower === 'cookie' || lower === 'origin' || lower === 'referer' || lower === 'accept-encoding') continue;
+      outgoing.set(lower, value);
+    }
+    outgoing.set('cookie', cookie);
+    outgoing.set('origin', this.origin);
+    outgoing.set('referer', `${this.origin}/`);
+    outgoing.set('accept-encoding', 'identity');
+    return fetch(`${this.origin}${path}`, {
+      method,
+      headers: outgoing,
+      body: method === 'GET' || method === 'HEAD' ? undefined : body,
+      redirect: 'manual',
+    });
+  }
+
+  async openWebSocket(path) {
+    const cookie = await this.ensureCookie();
+    const url = new URL(path, this.origin);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    return new WebSocket(url.href, {
+      headers: {
+        cookie,
+        origin: this.origin,
+      },
+    });
+  }
+}
+
+class DshSpawner {
+  constructor(args) {
+    this.args = args;
+    this.child = null;
+    this.launchUrl = null;
+    this.origin = null;
+    this.waiters = [];
+    this.starting = null;
+    this.stopping = false;
+  }
+
+  async ensureStarted() {
+    if (this.launchUrl && this.origin) {
+      return { launchUrl: this.launchUrl, origin: this.origin };
+    }
+    if (this.starting) return this.starting;
+    this.starting = new Promise((resolve, reject) => {
+      const child = spawn(
+        this.args.dshCommand,
+        ['web', '--no-open', '--host', '127.0.0.1', '--port', '0'],
+        { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      this.child = child;
+      console.log(`[bridge] started DSH process pid=${child.pid}`);
+      let stdout = '';
+      const waiters = [{ resolve, reject }];
+      const timeout = setTimeout(() => {
+        for (const waiter of waiters.splice(0)) waiter.reject(new Error('timed out waiting for DSH startup URL'));
+      }, 30000);
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString();
+        const match = stdout.match(/dsh web:\s+(http:\/\/[^\s]+token=[A-Za-z0-9_-]+)/);
+        if (match && !this.launchUrl) {
+          this.launchUrl = match[1];
+          this.origin = normalizeOrigin(this.launchUrl);
+          clearTimeout(timeout);
+          for (const waiter of waiters.splice(0)) {
+            waiter.resolve({ launchUrl: this.launchUrl, origin: this.origin });
+          }
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        const text = chunk.toString().trim();
+        if (text) console.error(`[dsh] ${text}`);
+      });
+      child.on('exit', (code, signal) => {
+        console.log(`[bridge] DSH process exited code=${code} signal=${signal ?? ''}`);
+        clearTimeout(timeout);
+        for (const waiter of waiters.splice(0)) {
+          waiter.reject(new Error('DSH process exited before printing its URL'));
+        }
+        this.child = null;
+        this.launchUrl = null;
+        this.origin = null;
+        this.starting = null;
+      });
+    });
+    try {
+      return await this.starting;
+    } catch (error) {
+      this.starting = null;
+      throw error;
+    }
+  }
+
+  async stop() {
+    this.stopping = true;
+    if (this.child) {
+      this.child.kill('SIGTERM');
+      this.child = null;
+    }
+  }
+}
+
+function connectHub(args, auth, spawner) {
+  const hubUrl = new URL('/ws/agent', args.hub);
+  hubUrl.protocol = hubUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  hubUrl.searchParams.set('device_id', args.deviceId);
+  hubUrl.searchParams.set('role', 'dsh');
+  if (args.token) hubUrl.searchParams.set('token', args.token);
+  hubUrl.searchParams.set('name', args.name);
+
+  let retryDelay = 500;
+  let stopped = false;
+  const wsSessions = new Map();
+
+  function closeAllSessions() {
+    for (const entry of wsSessions.values()) {
+      try {
+        entry.ws?.close(1001, 'bridge reconnecting');
+      } catch (_) {}
+    }
+    wsSessions.clear();
+  }
+
+  async function handleHttp(message, socket) {
+    try {
+      const body = message.body ? Buffer.from(message.body, 'base64') : undefined;
+      const result = await auth.request(message.method, message.path, message.headers ?? [], body);
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          type: 'http_response',
+          requestId: message.requestId,
+          status: result.status,
+          headers: result.headers,
+          body: result.body,
+        }));
+      }
+    } catch (error) {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          type: 'http_error',
+          requestId: message.requestId,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      }
+    }
+  }
+
+  function handleWsOpen(message, socket) {
+    const session = { ws: null, closed: false };
+    wsSessions.set(message.requestId, session);
+    auth.openWebSocket(message.path).then((ws) => {
+      if (session.closed) {
+        ws.close();
+        return;
+      }
+      session.ws = ws;
+      ws.binaryType = 'arraybuffer';
+      ws.addEventListener('open', () => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'ws_opened', requestId: message.requestId }));
+        }
+      });
+      ws.addEventListener('message', (event) => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        if (typeof event.data === 'string') {
+          socket.send(JSON.stringify({
+            type: 'ws_frame',
+            requestId: message.requestId,
+            data: event.data,
+            binary: false,
+          }));
+        } else {
+          const bytes = Buffer.from(event.data);
+          socket.send(JSON.stringify({
+            type: 'ws_frame',
+            requestId: message.requestId,
+            data: bytes.toString('base64'),
+            binary: true,
+          }));
+        }
+      });
+      ws.addEventListener('close', (event) => {
+        wsSessions.delete(message.requestId);
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({
+            type: 'ws_close',
+            requestId: message.requestId,
+            code: event.code,
+            reason: event.reason,
+          }));
+        }
+      });
+      ws.addEventListener('error', () => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({
+            type: 'ws_error',
+            requestId: message.requestId,
+            error: 'DSH WebSocket connection failed',
+          }));
+        }
+      });
+    }).catch((error) => {
+      wsSessions.delete(message.requestId);
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          type: 'ws_error',
+          requestId: message.requestId,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      }
+    });
+  }
+
+  function connect() {
+    if (stopped) return;
+    const socket = new WebSocket(hubUrl.href);
+    let opened = false;
+
+    socket.addEventListener('open', () => {
+      opened = true;
+      retryDelay = 500;
+      console.log(`[bridge] connected to hub as ${args.deviceId} (${args.name})`);
+    });
+
+    socket.addEventListener('message', (event) => {
+      if (typeof event.data !== 'string') return;
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch (_) {
+        return;
+      }
+      switch (message.type) {
+        case 'hello_ack':
+          console.log(`[bridge] hub acknowledged role=${message.role} connection=${message.connectionId}`);
+          break;
+        case 'http_request':
+          void handleHttp(message, socket);
+          break;
+        case 'ws_open':
+          handleWsOpen(message, socket);
+          break;
+        case 'ws_frame': {
+          const session = wsSessions.get(message.requestId);
+          const ws = session?.ws;
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          try {
+            if (message.binary) {
+              ws.send(Buffer.from(message.data, 'base64'));
+            } else {
+              ws.send(message.data);
+            }
+          } catch (_) {}
+          break;
+        }
+        case 'ws_close': {
+          const session = wsSessions.get(message.requestId);
+          session?.ws?.close(1000);
+          wsSessions.delete(message.requestId);
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    socket.addEventListener('close', (event) => {
+      closeAllSessions();
+      if (stopped) return;
+      console.log(`[bridge] hub connection closed code=${event.code}; reconnecting in ${retryDelay}ms`);
+      setTimeout(connect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 10000);
+    });
+
+    socket.addEventListener('error', () => {
+      // close will follow; avoid noisy duplicate logging
+    });
+
+    return socket;
+  }
+
+  return {
+    start: connect,
+    stop() {
+      stopped = true;
+      closeAllSessions();
+    },
+  };
+}
+
+async function main() {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(2);
+  }
+
+  const spawner = args.spawnDsh ? new DshSpawner(args) : null;
+  if (spawner) {
+    const started = await spawner.ensureStarted();
+    console.log(`[bridge] DSH listening at ${started.origin}`);
+  }
+  const auth = new DshAuth(args, spawner);
+  if (!args.spawnDsh) {
+    await auth.ensureCookie();
+  }
+
+  const hub = connectHub(args, auth, spawner);
+  hub.start();
+
+  const shutdown = async () => {
+    hub.stop();
+    if (spawner) await spawner.stop();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => { void shutdown(); });
+  process.on('SIGTERM', () => { void shutdown(); });
+  console.log(`[bridge] RustDevice DSH bridge ${VERSION} device=${args.deviceId} hub=${args.hub}`);
+}
+
+main().catch((error) => {
+  console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.stack || error.message : String(error)}`);
+  process.exit(1);
+});
