@@ -23,15 +23,16 @@
 //   hub as non-sensitive `agent_status` messages.
 
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { startDirectServer } from './direct.mjs';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const WS_OPEN_TIMEOUT_MS = 10000;
 const AGENT_POLL_MS = 1000;
 const AGENT_STATES = new Set(['managed', 'starting', 'external_detected', 'dsh_missing', 'error']);
@@ -126,8 +127,11 @@ function mapAgentStatus(raw) {
   if (!AGENT_STATES.has(raw.state) || !AGENT_MODES.has(raw.mode)) return null;
   const since = Number.isInteger(raw.since) && raw.since >= 0 ? raw.since : null;
   if (since === null) return null;
-  let lastError = typeof raw.lastError === 'string' ? raw.lastError.trim() : '';
-  if (!lastError || lastError.length > 240 || SENSITIVE_TEXT.test(lastError)) lastError = '';
+  let lastError =
+    typeof raw.lastError === 'string'
+      ? raw.lastError.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim()
+      : '';
+  if (!lastError || lastError.length > 512 || SENSITIVE_TEXT.test(lastError)) lastError = '';
   const version =
     typeof raw.version === 'string' && raw.version.trim()
       ? raw.version.trim().slice(0, 64)
@@ -333,6 +337,24 @@ function withTimeout(promise, ms, message) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+// P3 upstream-path invariant: every path handed to DshAuth (`_fetch` and `openWebSocket`) must be an
+// absolute path on the configured DSH origin. Rejecting paths without a leading `/` blocks the
+// `${origin}${path}` -> `http://host:port@evil` userinfo escape; rejecting `//...`, `/@...`,
+// backslashes and control characters blocks protocol-relative / authority confusion and header
+// injection at a single choke point.
+export function normalizeUpstreamPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/')) {
+    throw new Error('invalid DSH upstream path');
+  }
+  if (path.startsWith('//') || path.startsWith('/@') || path.includes('\\')) {
+    throw new Error('invalid DSH upstream path');
+  }
+  if (/[\u0000-\u001f\u007f]/.test(path)) {
+    throw new Error('invalid DSH upstream path');
+  }
+  return path;
+}
+
 class DshAuth {
   constructor(args, spawner) {
     this.args = args;
@@ -413,6 +435,7 @@ class DshAuth {
   }
 
   async _fetch(method, path, headers, body, cookie) {
+    const safePath = normalizeUpstreamPath(path);
     const outgoing = new Headers();
     for (const [name, value] of headers) {
       const lower = name.toLowerCase();
@@ -423,7 +446,7 @@ class DshAuth {
     outgoing.set('origin', this.origin);
     outgoing.set('referer', `${this.origin}/`);
     outgoing.set('accept-encoding', 'identity');
-    return fetch(`${this.origin}${path}`, {
+    return fetch(`${this.origin}${safePath}`, {
       method,
       headers: outgoing,
       body: method === 'GET' || method === 'HEAD' ? undefined : body,
@@ -432,11 +455,13 @@ class DshAuth {
   }
 
   async openWebSocket(path) {
+    // Validate before any cookie/network work; `new URL(...)` would treat `//host` as another host.
+    const rawPath = normalizeUpstreamPath(
+      typeof path === 'string' && path.length ? path : '/',
+    );
     const cookie = await this.ensureCookie();
-    // Anchor the upstream URL at the configured DSH origin. `new URL(path, origin)` would treat a
-    // leading `//host/...` path as protocol-relative and could send the DSH cookie to another host.
-    const rawPath = typeof path === 'string' && path.length ? path : '/';
-    const url = new URL(`${this.origin}${rawPath.startsWith('/') ? '' : '/'}${rawPath}`);
+    // Anchor the upstream URL at the configured DSH origin; the validated path is always absolute.
+    const url = new URL(`${this.origin}${rawPath}`);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     return new WebSocket(url.href, {
       headers: {
@@ -462,6 +487,28 @@ function sanitizedDshEnv(base = process.env) {
   return env;
 }
 
+const MAX_DIAGNOSTIC_LINE = 240;
+const MAX_DIAGNOSTIC_LINES_PER_CHUNK = 4;
+const MAX_DIAGNOSTIC_LINES_PER_CHILD = 80;
+
+// P2-7: legacy `--spawn-dsh` DSH stderr used to be printed raw, which can leak launch tokens/URLs,
+// cookies, absolute paths or credentials. Keep only a bounded, redacted diagnostic summary.
+export function redactDiagnostic(text) {
+  let out = String(text ?? '');
+  out = out.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+  // URLs first: they can embed tokens in the query and must never reach the path/token passes.
+  out = out.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, '<url>');
+  out = out.replace(/\bdsh-auth-[A-Za-z0-9_-]+=[^;\s"']+/gi, 'dsh-auth=<redacted>');
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer <redacted>');
+  out = out.replace(/[?&]token=[^\s&"'<>]+/gi, 'token=<redacted>');
+  out = out.replace(/\b(token|authorization|password|secret|cookie)\s*[:=]\s*[^\s"']+/gi, '$1=<redacted>');
+  out = out.replace(/(?:[A-Za-z]:\\|\/)[^\s"'<>()]+/g, '<path>');
+  out = out.replace(/[A-Za-z0-9_-]{32,}/g, '<redacted>');
+  out = out.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  if (out.length > MAX_DIAGNOSTIC_LINE) out = `${out.slice(0, MAX_DIAGNOSTIC_LINE)}…`;
+  return out;
+}
+
 class DshSpawner {
   constructor(args) {
     this.args = args;
@@ -471,6 +518,8 @@ class DshSpawner {
     this.waiters = [];
     this.starting = null;
     this.stopping = false;
+    this.diagLines = 0;
+    this.diagSuppressed = false;
   }
 
   async ensureStarted() {
@@ -504,8 +553,25 @@ class DshSpawner {
         }
       });
       child.stderr.on('data', (chunk) => {
-        const text = chunk.toString().trim();
-        if (text) console.error(`[dsh] ${text}`);
+        if (this.diagLines >= MAX_DIAGNOSTIC_LINES_PER_CHILD) {
+          if (!this.diagSuppressed) {
+            this.diagSuppressed = true;
+            console.error('[dsh] further DSH diagnostic output suppressed');
+          }
+          return;
+        }
+        // Bound the chunk before splitting so a flood cannot grow the log or burn CPU.
+        const text = chunk.toString().slice(0, 16 * 1024);
+        const lines = text.split(/\r?\n/).filter((line) => line.trim());
+        const shown = lines.slice(0, MAX_DIAGNOSTIC_LINES_PER_CHUNK);
+        for (const line of shown) {
+          if (this.diagLines >= MAX_DIAGNOSTIC_LINES_PER_CHILD) break;
+          this.diagLines += 1;
+          console.error(`[dsh] ${redactDiagnostic(line)}`);
+        }
+        if (lines.length > shown.length) {
+          console.error(`[dsh] (${lines.length - shown.length} more DSH diagnostic line(s) suppressed)`);
+        }
       });
       child.on('exit', (code, signal) => {
         console.log(`[bridge] DSH process exited code=${code} signal=${signal ?? ''}`);
@@ -894,7 +960,20 @@ async function main() {
   console.log(`[bridge] RustDevice DSH bridge ${VERSION} device=${args.deviceId} hub=${args.hub}`);
 }
 
-main().catch((error) => {
-  console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.stack || error.message : String(error)}`);
-  process.exit(1);
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch (_) {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.stack || error.message : String(error)}`);
+    process.exit(1);
+  });
+}
+
+export { DshAuth, DshSpawner };

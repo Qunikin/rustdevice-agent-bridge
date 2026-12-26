@@ -318,6 +318,12 @@ async function handleHttp(state, req, res) {
   const rest = match[2] ?? '';
   const search = queryWithoutToken(url.search);
   const isNavigation = method === 'GET' || method === 'HEAD';
+  // P3: reject `//host`, `/@host` and backslash upstream paths before any redirect/proxy. The
+  // DshAuth layer enforces the same invariant (defense in depth); old clients still see a plain 404.
+  if (rest.startsWith('//') || rest.includes('\\') || rest.startsWith('/@')) {
+    sendText(res, 404, 'Not found');
+    return;
+  }
   if (isNavigation && (auth.query || (!rest && url.pathname !== `${canonicalPrefix}/`))) {
     // Exchange the direct token for an HttpOnly cookie scoped to this device's path and redirect
     // to the clean URL, mirroring the hub's token-to-cookie handoff.
@@ -674,6 +680,11 @@ async function handleUpgrade(state, req, socket, head) {
     return;
   }
   const upstreamPath = `${match[2] || '/'}${queryWithoutToken(url.search)}`;
+  // P3: never hand protocol-relative / `@`-authority / backslash paths to the upstream opener.
+  if (upstreamPath.startsWith('//') || upstreamPath.includes('\\') || upstreamPath.startsWith('/@')) {
+    failUpgrade(404, 'Not found');
+    return;
+  }
 
   // Bound the whole open (cookie exchange included); close a socket that resolves after a timeout
   // instead of leaving it orphaned.

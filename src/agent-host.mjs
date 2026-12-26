@@ -19,7 +19,9 @@
 
 import { spawn } from 'node:child_process';
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -33,14 +35,17 @@ import net from 'node:net';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-const AGENT_VERSION = '0.4.3-agent';
+const AGENT_VERSION = '0.5.0-agent';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_PATH = join(HERE, 'bridge.mjs');
 const DEFAULT_HUB_URL = 'http://127.0.0.1:21122';
 const DEFAULT_EXTERNAL_PORT = 3080;
 const EXTERNAL_PROBE_INTERVAL_MS = 2000;
 const DSH_START_TIMEOUT_MS = 60000;
+const DSH_MISSING_RETRY_MS = 10000;
+const DSH_MISSING_LOG_MS = 60000;
 const CHILD_STABLE_MS = 30000;
+const MAX_ERROR_CHARS = 512;
 const EXTERNAL_PORTS = new Set([200, 302, 303, 401, 403]);
 
 const SECRETS = [];
@@ -65,7 +70,7 @@ function logError(message) {
 }
 function sanitizeError(value) {
   const raw = String(value ?? '').replace(/\s+/g, ' ').trim();
-  return redact(raw).slice(0, 160) || 'unknown error';
+  return redact(raw).slice(0, MAX_ERROR_CHARS) || 'unknown error';
 }
 function nowSec() {
   return Math.floor(Date.now() / 1000);
@@ -76,6 +81,24 @@ function safeHostname() {
   } catch (_) {
     return 'rustdevice-dsh';
   }
+}
+// PATH-aware availability probe used while in `dsh_missing`: does the configured executable
+// exist and is it executable? No process is spawned for the probe and nothing is logged.
+function executableAvailable(command) {
+  if (typeof command !== 'string' || !command) return false;
+  const check = (candidate) => {
+    try {
+      accessSync(candidate, fsConstants.X_OK);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  if (command.includes('/')) return check(command);
+  for (const dir of String(process.env.PATH ?? '').split(':')) {
+    if (dir && check(join(dir, command))) return true;
+  }
+  return false;
 }
 
 function usage() {
@@ -101,6 +124,7 @@ OPTIONS:
   --external-port <port> Port probed as an external DSH (default 3080, or config externalPort)
   --dsh-command <cmd>    DSH executable for managed mode (default: dsh)
   --dsh-home <dir>       DSH_HOME for the managed DSH only (default: inherit/same ~/.dsh)
+  --dsh-retry-ms <ms>    Re-check interval while dsh_missing (default 10000; 100..60000)
   --hub-url <url>        Override config hubUrl (no credentials/query in URL)
   --device-id <id>       Override config deviceId
   --name <name>          Override config name
@@ -114,7 +138,8 @@ OPTIONS:
 Config ($XDG_CONFIG_HOME/rustdevice/dsh-agent.json, 0600):
   { "hubUrl": "http://<hub>:21122", "hubToken": "<secret>", "deviceId": "<id>",
     "name": "<display name>", "port": null, "mode": "managed",
-    "dshCommand": "dsh", "dshHome": null, "directListen": "auto", "externalPort": 3080 }
+    "dshCommand": "dsh", "dshHome": null, "directListen": "auto", "externalPort": 3080,
+    "dshRetryMs": 10000 }
   If the file is missing, hubUrl/hubToken are read read-only from the existing RustDevice
   local options ($XDG_CONFIG_HOME/rustdevice/RustDevice_local.toml [options]
   rustdevice-dsh-hub / rustdevice-dsh-token). Both hubToken and the DSH launch URL are passed
@@ -132,7 +157,15 @@ Notes:
   already-running DSH (e.g. 127.0.0.1:3080); external detection is read-only HTTP GET only.
 - DSH failures restart after 1s and 2s; the third consecutive DSH failure is terminal error
   until the agent host is restarted. Bridge failures restart with 1s/2s/4s backoff (capped).
+- If the managed DSH executable is missing (ENOENT/EACCES) the host enters dsh_missing and
+  re-checks every dshRetryMs (default 10s) while remaining in dsh_missing; as soon as the
+  executable appears, managed startup proceeds automatically (probe log is rate-limited).
+  Other spawn failures (e.g. ELOOP/EMFILE) count as DSH failures and use the same 1s/2s/
+  terminal-error backoff, so the state never sticks in starting/managed.
+- SIGINT/SIGTERM handlers are installed before any child is spawned; a signal during the
+  startup window still cleans up any already-started child (no orphans).
 - A managed DSH is restarted with the configured port when free, otherwise on an ephemeral port.
+- --spawn-dsh stderr on the legacy bridge path is redacted and length-limited before logging.
 - SIGTERM/SIGINT stops bridge then DSH, writes dsh_missing and exits 0.
 `);
 }
@@ -146,6 +179,7 @@ function parseArgs(argv) {
     externalPort: null,
     dshCommand: null,
     dshHome: null,
+    dshRetryMs: null,
     hubUrl: null,
     deviceId: null,
     name: null,
@@ -199,6 +233,14 @@ function parseArgs(argv) {
       case '--dsh-home':
         args.dshHome = takeValue();
         break;
+      case '--dsh-retry-ms': {
+        const value = Number(takeValue());
+        if (!Number.isInteger(value) || value < 100 || value > 60000) {
+          throw new Error('--dsh-retry-ms must be an integer in 100..60000');
+        }
+        args.dshRetryMs = value;
+        break;
+      }
       case '--hub-url':
         args.hubUrl = takeValue();
         break;
@@ -301,6 +343,14 @@ function validatePort(value, label, { allowNull = true } = {}) {
   return port;
 }
 
+function validateRetryMs(value) {
+  const ms = Number(value);
+  if (!Number.isInteger(ms) || ms < 100 || ms > 60000) {
+    throw new Error('dshRetryMs must be an integer in 100..60000');
+  }
+  return ms;
+}
+
 async function readStdinLine() {
   if (process.stdin.isTTY) throw new Error('--hub-token-stdin requires piped stdin');
   const chunks = [];
@@ -365,6 +415,7 @@ async function loadConfig(args) {
   const externalPort =
     args.externalPort ?? validatePort(raw.externalPort ?? DEFAULT_EXTERNAL_PORT, 'externalPort', { allowNull: false });
   const port = validatePort(raw.port, 'port');
+  const dshRetryMs = validateRetryMs(args.dshRetryMs ?? raw.dshRetryMs ?? DSH_MISSING_RETRY_MS);
   addSecret(hubToken);
   return {
     paths,
@@ -379,6 +430,7 @@ async function loadConfig(args) {
     dshHome: dshHome ? String(dshHome) : null,
     directListen,
     externalPort,
+    dshRetryMs,
   };
 }
 
@@ -409,6 +461,7 @@ function writeInitConfig(args) {
     dshCommand: 'dsh',
     directListen: 'auto',
     externalPort: DEFAULT_EXTERNAL_PORT,
+    dshRetryMs: DSH_MISSING_RETRY_MS,
   };
   writeFile0600(paths.config, `${JSON.stringify(template, null, 2)}\n`);
   console.log(`config template written (0600): ${paths.config}`);
@@ -436,6 +489,8 @@ class AgentHost {
     this.dshUrl = null;
     this.dshFailures = 0;
     this.bridgeFailures = 0;
+    this.dshMissingTimer = null;
+    this.dshMissingLoggedAt = 0;
     this.expectedBridgeStop = null;
     this.timers = new Set();
     this.dshStartTimer = null;
@@ -576,6 +631,7 @@ class AgentHost {
   }
 
   async startManaged() {
+    if (this.shuttingDown || this.terminal) return;
     this.setState('starting', null);
     this.startProbing();
     await this.spawnDsh();
@@ -588,6 +644,8 @@ class AgentHost {
       log(`configured DSH port ${port} is busy; using an ephemeral port for the managed DSH`);
       port = 0;
     }
+    // A signal may have arrived while awaiting the port probe; never spawn after shutdown begins.
+    if (this.shuttingDown || this.terminal || this.dshChild) return;
     const targetPort = port || 0;
     let child;
     try {
@@ -596,7 +654,7 @@ class AgentHost {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (error) {
-      this.handleDshSpawnError(error);
+      void this.handleDshSpawnError(error);
       return;
     }
     this.dshChild = child;
@@ -653,31 +711,105 @@ class AgentHost {
     });
     child.on('error', (error) => {
       if (this.dshChild !== child) return;
-      this.handleDshSpawnError(error);
+      void this.handleDshSpawnError(error);
     });
     child.on('exit', (code, signal) => {
       void this.handleDshExit(child, code, signal, captured);
     });
   }
 
-  handleDshSpawnError(error) {
+  async handleDshSpawnError(error) {
     if (this.shuttingDown || this.terminal) return;
     const code = error?.code;
     if (code === 'ENOENT' || code === 'EACCES') {
-      this.dshChild = null;
-      this.dshPid = null;
-      this.dshPort = null;
-      this.dshUrl = null;
-      this.terminal = true;
-      this.clearTimer(this.dshStartTimer);
-      this.dshStartTimer = null;
-      this.setState('dsh_missing', `dsh executable not available (${this.config.dshCommand})`);
-      logError(`managed DSH executable not available (${this.config.dshCommand}); entering dsh_missing`);
-      logError(`managed DSH cannot start: ${sanitizeError(error?.message)}`);
-      void this.stopBridge();
+      this.enterDshMissing();
+      if (error?.message) logError(`managed DSH cannot start: ${sanitizeError(error.message)}`);
       return;
     }
-    logError(`managed DSH spawn error: ${sanitizeError(error?.message)}`);
+    // Any other spawn error (ELOOP, EMFILE, ENOEXEC, ...) must never leave the state stuck in
+    // starting/managed: count it as a DSH failure, back off 1s/2s and make the third consecutive
+    // failure terminal (error + sanitized lastError).
+    this.dshChild = null;
+    this.dshPid = null;
+    this.dshPort = null;
+    this.dshUrl = null;
+    this.expectedDshStop = null;
+    this.clearTimer(this.dshStartTimer);
+    this.dshStartTimer = null;
+    this.clearTimer(this.dshStableTimer);
+    this.dshStableTimer = null;
+    await this.stopBridge();
+    if (this.shuttingDown || this.terminal) return;
+    const reason = `managed DSH could not start (${code || 'spawn error'})`;
+    logError(`${reason}: ${sanitizeError(error?.message)}`);
+    this.dshFailures += 1;
+    if (this.dshFailures >= 3) {
+      this.terminal = true;
+      this.setState('error', `${reason}; giving up after 3 consecutive DSH failures`);
+      logError(`DSH failed ${this.dshFailures} consecutive times; entering terminal error state`);
+      return;
+    }
+    const delay = this.dshFailures === 1 ? 1000 : 2000;
+    this.setState('starting', `${reason}; restarting in ${delay}ms`);
+    log(`DSH failed to start; retrying in ${delay}ms (failure ${this.dshFailures}/3)`);
+    this.addTimer(
+      setTimeout(() => {
+        if (!this.shuttingDown && !this.terminal) void this.spawnDsh();
+      }, delay),
+    );
+  }
+
+  enterDshMissing() {
+    if (this.shuttingDown || this.terminal) return;
+    this.dshChild = null;
+    this.dshPid = null;
+    this.dshPort = null;
+    this.dshUrl = null;
+    this.expectedDshStop = null;
+    this.clearTimer(this.dshStartTimer);
+    this.dshStartTimer = null;
+    this.clearTimer(this.dshStableTimer);
+    this.dshStableTimer = null;
+    this.clearTimer(this.dshMissingTimer);
+    this.dshMissingTimer = null;
+    this.dshFailures = 0; // missing executable is an environment condition, not a crash loop
+    this.dshMissingLoggedAt = Date.now();
+    this.setState('dsh_missing', `dsh executable not available (${this.config.dshCommand})`);
+    logError(
+      `managed DSH executable not available (${this.config.dshCommand}); entering dsh_missing, re-checking every ${this.config.dshRetryMs}ms`,
+    );
+    void this.stopBridge();
+    this.startMissingRetry();
+  }
+
+  startMissingRetry() {
+    if (this.dshMissingTimer || this.shuttingDown || this.terminal) return;
+    this.dshMissingTimer = this.addTimer(
+      setInterval(() => {
+        if (this.shuttingDown || this.terminal) return;
+        if (this.dshChild) {
+          this.clearTimer(this.dshMissingTimer);
+          this.dshMissingTimer = null;
+          return;
+        }
+        if (!executableAvailable(this.config.dshCommand)) {
+          const now = Date.now();
+          if (now - this.dshMissingLoggedAt >= DSH_MISSING_LOG_MS) {
+            this.dshMissingLoggedAt = now;
+            log(
+              `managed DSH executable still not available (${this.config.dshCommand}); still re-checking every ${this.config.dshRetryMs}ms`,
+            );
+          }
+          return;
+        }
+        this.clearTimer(this.dshMissingTimer);
+        this.dshMissingTimer = null;
+        this.dshFailures = 0;
+        log('managed DSH executable is now available; starting managed DSH');
+        this.setState('starting', null);
+        void this.spawnDsh();
+      }, this.config.dshRetryMs),
+    );
   }
 
   async handleDshExit(child, code, signal, captured) {
@@ -826,6 +958,8 @@ class AgentHost {
     this.shuttingDown = true;
     this.clearTimer(this.probeTimer);
     this.probeTimer = null;
+    this.clearTimer(this.dshMissingTimer);
+    this.dshMissingTimer = null;
     for (const timer of [...this.timers]) this.clearTimer(timer);
     const dsh = this.dshChild;
     this.expectedDshStop = dsh;
@@ -877,16 +1011,14 @@ class AgentHost {
   }
 
   async run() {
+    if (this.shuttingDown) return;
     if (this.config.mode === 'managed') {
       await this.startManaged();
     } else {
       await this.runExternalSupervisor();
     }
-    const stop = () => {
-      void this.shutdown(0);
-    };
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
+    // SIGINT/SIGTERM handlers are installed in main() before any child can be spawned, so a signal
+    // arriving during the startup window still runs the idempotent shutdown (no orphaned children).
     // Keep alive while children/timers exist; exit naturally only in external --once (not here).
     await new Promise(() => {});
   }
@@ -971,6 +1103,20 @@ async function main() {
       process.exit(1);
     }
   }
+  // Install SIGINT/SIGTERM handling before loading config or spawning any child: a signal in the
+  // startup window must never leave an orphaned DSH/bridge behind. Before the host exists no child
+  // has been spawned, so exiting immediately is safe; afterwards shutdown is idempotent and cleans
+  // up all children/timers.
+  let activeHost = null;
+  const onSignal = () => {
+    if (activeHost) {
+      void activeHost.shutdown(0);
+      return;
+    }
+    process.exit(0);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   if (args.status) {
     const paths = pathsFor(args);
     if (!existsSync(paths.stateFile)) {
@@ -1011,6 +1157,7 @@ async function main() {
   }
   log(`starting ${AGENT_VERSION} mode=${config.mode} device=${config.deviceId} config=${config.source || config.paths.config}`);
   const host = new AgentHost(config, args);
+  activeHost = host;
   process.on('uncaughtException', (error) => {
     logError(`uncaught: ${sanitizeError(error?.message)}`);
     void host.shutdown(1);
