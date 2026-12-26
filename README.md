@@ -86,27 +86,34 @@ Use the options below to restrict or disable it:
 # Disable the direct listener entirely (the hub relay keeps working; hub discovery is cleared)
 node src/bridge.mjs ... --direct-listen off
 
-# Bind only a specific interface (e.g. loopback for local-only access)
+# Bind only a specific interface; only that bind host is auto-advertised (plus any --direct-advertise)
 node src/bridge.mjs ... --direct-listen 127.0.0.1:21123
 
 # Advertise explicit hosts instead of relying on auto-detection (repeatable or comma-separated;
 # raw IPv6 addresses are fine and are bracketed by the hub when it builds URLs)
 node src/bridge.mjs ... --direct-advertise 192.168.1.20,tailscale-host --direct-advertise 100.64.1.5
 
-# Use a fixed direct token instead of the random per-run token (16..256 chars, no whitespace)
+# Use a fixed direct token instead of the random per-run token
+# (16..256 characters / Unicode code points, no whitespace)
 node src/bridge.mjs ... --direct-token '<direct-secret>'
 ```
 
 How the pieces fit:
 
-- **Hosts**: the advertised list starts with any `--direct-advertise` entries and then adds
+- **Hosts**: when the listener binds a wildcard address (`--direct-listen auto`, `0.0.0.0:<port>`
+  or `[::]:<port>`), the advertised list starts with any `--direct-advertise` entries and then adds
   non-internal IPv4 interfaces (Tailscale/CGNAT `100.64.0.0/10` first, then RFC 1918 LAN, then
-  public) plus `127.0.0.1`, capped at the hub's limit of 8 hosts. Link-local
-  `169.254.0.0/16` and unspecified addresses are skipped. Use `--direct-advertise` to add a DNS
-  name or an IPv6 address that auto-detection does not collect.
-- **Token**: random 24 bytes (base64url) per run unless `--direct-token` is given. It is never
-  printed by the bridge or written to logs; the shared hub token and the DSH launch token are
-  separate secrets. Note that `--direct-token`, like `--token`, is visible in the local process list.
+  public) plus `127.0.0.1`, capped at the hub's limit of 8 hosts. When `--direct-listen` names a
+  specific host (for example `127.0.0.1:<port>` or `[::1]:<port>`), that bind host is the only
+  auto-advertised host (in addition to any `--direct-advertise` entries), so the hub never offers
+  candidates the listener is not bound to. Link-local `169.254.0.0/16` and unspecified addresses
+  are skipped. Raw IPv6 hosts are bracketed in URLs. Use `--direct-advertise` to add a DNS name or
+  another address that auto-detection does not collect.
+- **Token**: random 24 bytes (base64url) per run unless `--direct-token` is given. The explicit
+  token is validated by Unicode code points (16..256, matching the hub) and must not contain
+  whitespace. It is never printed by the bridge or written to logs; the shared hub token and the
+  DSH launch token are separate secrets. Note that `--direct-token`, like `--token`, is visible in
+  the local process list.
 - **Discovery**: the hub's `GET /api/dsh` (Bearer auth) returns, for each DSH device, an optional
   `direct` object with `urls` (candidate `http://host:port` base URLs, ready to append `/dsh/<id>/`)
   and `token`. The direct token is only exposed through this authenticated API; `/api/devices` and
@@ -129,9 +136,11 @@ Security model for the direct listener:
   TLS-terminating tunnel; do not expose port 21123 to the public internet.
 - Binding `0.0.0.0` means every interface is reachable; `/health` is public and the DSH relay paths
   require the per-run token (as query token, HttpOnly cookie, or `Bearer`). Use
-  `--direct-listen 127.0.0.1:<port>` or a private-interface IP to narrow exposure, or
-  `--direct-listen off` to disable the listener completely.
-- The token is compared in constant time; token length/whitespace is validated on startup. A browser
+  `--direct-listen 127.0.0.1:<port>` or a private-interface IP to narrow exposure (only that bind
+  host is then advertised automatically), or `--direct-listen off` to disable the listener
+  completely.
+- The token is compared in constant time; token length (Unicode code points, matching the hub) and
+  whitespace are validated on startup. A browser
   that opens `?token=...` gets a 302 to a URL without the token and an HttpOnly, SameSite=Lax cookie
   scoped to `/dsh/<id>/`; the token is stripped from the query before it reaches DSH. Browser
   `Cookie`, `Origin`, `Referer` and a matching direct `Authorization` header are not forwarded to

@@ -21,6 +21,7 @@ const MAX_TOKEN_LENGTH = 256;
 const OPEN_TIMEOUT_MS = 10000;
 const REQUEST_TIMEOUT_MS = 30000;
 const HOST_INVALID = /[\s/\\?#@\[\]\x00-\x1f\x7f]/;
+const WILDCARD_BIND_HOSTS = new Set(['0.0.0.0', '::']);
 
 function withTimeout(promise, ms, message) {
   let timer;
@@ -189,8 +190,16 @@ function normalizeAdvertise(list) {
   return result;
 }
 
-export function directHosts(advertise = []) {
+export function directHosts(advertise = [], bindHost = null) {
   const hosts = normalizeAdvertise(advertise);
+  const bound = normalizeHost(bindHost);
+  if (bound && !WILDCARD_BIND_HOSTS.has(bound)) {
+    // A listener bound to one specific address is only reachable there, so auto-advertise that
+    // bind host instead of every interface; explicit --direct-advertise entries are still kept.
+    if (!hosts.includes(bound)) hosts.push(bound);
+    if (hosts.length > MAX_HOSTS) hosts.length = MAX_HOSTS;
+    return hosts;
+  }
   const interfaces = [];
   for (const addrs of Object.values(os.networkInterfaces())) {
     for (const addr of addrs ?? []) {
@@ -795,7 +804,10 @@ export async function startDirectServer(args, auth) {
       ? ''
       : String(args.directToken).trim();
   if (explicitToken) {
-    if (explicitToken.length < MIN_TOKEN_LENGTH || explicitToken.length > MAX_TOKEN_LENGTH) {
+    // Count Unicode code points, matching the hub's Rust `chars().count()` validation; JS `.length`
+    // counts UTF-16 code units and would accept an 8-emoji token the hub then rejects.
+    const tokenLength = [...explicitToken].length;
+    if (tokenLength < MIN_TOKEN_LENGTH || tokenLength > MAX_TOKEN_LENGTH) {
       throw new Error(
         `--direct-token must be ${MIN_TOKEN_LENGTH}..${MAX_TOKEN_LENGTH} characters`,
       );
@@ -852,7 +864,7 @@ export async function startDirectServer(args, auth) {
   server.on('error', (error) => {
     console.error(`[direct] listener error: ${error instanceof Error ? error.message : String(error)}`);
   });
-  const hosts = directHosts(args.directAdvertise);
+  const hosts = directHosts(args.directAdvertise, spec.host);
   const close = () => {
     for (const socket of state.sockets) {
       try {
