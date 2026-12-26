@@ -2,7 +2,7 @@
 
 `rustdevice-dsh-bridge` is a dependency-free Node project that lets a controller open the
 **DeepSeek Harness web UI** of another device through the RustDevice 21122 hub. It is the DSH leg of
-the delegated-control architecture requested for RustDevice:
+the delegated-control architecture requested for RustDevice. Current version: **0.3.0** (ships with RustDevice 0.4.3-beta).
 
 - `rustdevice-server` builds the `rustdevice-agent-server` binary, which listens on port **21122** and acts as the device hub;
 - this bridge runs next to the target device's local DSH, registers as `role=dsh`, and carries the
@@ -10,6 +10,9 @@ the delegated-control architecture requested for RustDevice:
 - optionally, it also serves a token-protected **direct listener** on the LAN/Tailscale
   (`--direct-listen`, default `0.0.0.0:21123`) and advertises it to the hub, which publishes the
   candidate URLs and token through `GET /api/dsh`;
+- from 0.4.3, an optional **managed agent host** (`src/agent-host.mjs`) can supervise a local
+  `dsh web` and this bridge, so controllers no longer need a manually copied `--dsh-url`/token
+  (managed same-profile DSH, token passed only over stdin, status reported to `/api/dsh`);
 - the RustDevice client (or any authenticated browser) opens
   `http://<hub>:21122/dsh/<device-id>/` to see the remote DSH UI, or talks to the direct listener
   when the controller can reach the DSH host directly.
@@ -75,6 +78,62 @@ node src/bridge.mjs --hub http://127.0.0.1:21122 --token 'hub-secret' \
 `--device-id` should match the device's RustDesk/RustDevice ID when the RustDevice client needs to
 associate the bridge with a bubble. The optional hub token can be omitted only when the hub itself
 runs without a token. Put the hub behind TLS/WireGuard or a TLS proxy on untrusted networks.
+
+## Managed agent host (0.4.3+, `src/agent-host.mjs`)
+
+The bridge above still supports the manual `--dsh-url`/`--dsh-token`/`--spawn-dsh` paths. For a
+zero-argument setup, run the Node supervisor instead of `bridge.mjs` directly:
+
+```bash
+# write a 0600 config template (hubToken empty; then fill it in or pass --hub-token-stdin)
+node src/agent-host.mjs --init-config --hub-url http://127.0.0.1:21122 --device-id 169497156 --name 'Ubuntu'
+
+# manage a local `dsh web` + bridge (default: real ~/.dsh, same profile as an existing 3080)
+node src/agent-host.mjs --hub-token-stdin < /run/secrets/dsh-agent-hub-token
+
+# inspect state without secrets; or probe an existing external DSH once
+node src/agent-host.mjs --status
+node src/agent-host.mjs --once --external-port 3080
+```
+
+- **Modes**: `managed` (default) spawns `dsh web --no-open --host 127.0.0.1 --port 0` and this bridge,
+  supervising both; `external` only probes an existing DSH read-only (`GET /` every 2s, 200/302/303/401/403
+  = present) and never kills/restarts/attaches to it. The managed path defaults to the real `~/.dsh`
+  (same profile/sessions/workspaces as an already running 3080 — see the 0.4.3 concurrency spike);
+  `--dsh-home <dir>` (or `DSH_HOME`) is for tests/sandbox copies only and affects only the managed child.
+- **Config/state**: config `--config <path>` (default `~/.config/rustdevice/dsh-agent.json`, `0600`,
+  `--init-config [--force]`; `--hub-url`, `--device-id`, `--name`, `--dsh-command`, `--dsh-home`,
+  `--mode`, `--external-port` override). State `--state-file <path>` (default
+  `~/.local/state/rustdevice/dsh-agent-state.json`, `0600`, atomic write) with `state`
+  (`starting|managed|external_detected|dsh_missing|error`), `mode`, `pid` (bridge), `dshPid`, `port`,
+  `since`, `lastError`, `version` (`0.4.3-agent`), `externalDetected`, `externalPort`, `updated_at`.
+  `--status` prints that state (no secrets); `--once` does a single external probe.
+- **Supervision**: DSH exit/start timeout (60s) restarts after 1s, then 2s; the third consecutive
+  failure becomes terminal `state=error` (bridge stopped; process kept for status/probe/SIGTERM;
+  restart agent-host after fixing DSH). A stable 30s resets the failure count. DSH stdout is captured
+  for the startup URL only and not forwarded; bridge logs are redacted again before printing.
+- **Secrets**: the hub token and the DSH launch URL are passed to the bridge only over **stdin**
+  (`--hub-token-stdin`, `--dsh-url-stdin`; agent-host writes hub token, then DSH URL as two lines and
+  closes the pipe). They never appear in argv, logs, state, `/api/dsh`, or child environments: DSH
+  and bridge children get a minimal environment with `RUSTDEVICE_HUB_TOKEN`, `RUSTDEVICE_DSH_URL`
+  and other token-bearing variables removed (`childEnv()`; 0.4.3 P1-1 fix). `--hub-token-stdin` on
+  agent-host itself is not separately tested yet (the bridge stdin path and the 95-check agent e2e
+  cover the handoff).
+- **Hub fields**: the bridge reads the agent state (`--agent-status-file`) and host capability state
+  (`--capabilities-file`, default `$XDG_STATE_HOME/rustdevice/host-capabilities.json`) and reports
+  them over `agent_status`; the hub exposes them on `GET /api/dsh` as `agent` (frozen 7 keys) and
+  `host_capabilities` (object or null), while `capabilities: ["dsh"]` remains unchanged. Old hubs
+  ignore `agent_status`; old bridges simply omit `agent` and send `host_capabilities: null`.
+- **Not provided**: no systemd unit/installer yet (run it under your own supervisor/user service);
+  no process takeover of an existing 3080 (use `external` detection or restart with managed mode
+  after confirming); no automatic DSH installation. `package.json` still only declares the bridge
+  `bin`; run `node src/agent-host.mjs` explicitly (packaging/bin is a known P2 follow-up).
+- **Platform note**: `host_capabilities` probing is real on Linux (Sunshine presence/systemd-user
+  state, GNOME ScreenCast portal capabilities); Windows is an interface placeholder and macOS/Android
+  report `unsupported` in 0.4.3. `virtual_display.available` is always false in 0.4.3 (no VDD creation).
+- See `design/11-0.4.3-update-record.md` in the workspace for the full 0.4.3 contract, spikes
+  (`r73_dsh_spike.md`, `r73_real_spike.md`) and P2 backlog (startup/SIGTERM windows, `dsh_missing`
+  retry wording, legacy `--spawn-dsh` stderr redaction).
 
 ## Direct listener (LAN/Tailscale P2P)
 
@@ -206,6 +265,12 @@ favicon/apple-touch icons) through without a relay cookie.
 - In-flight request bodies are buffered and base64-encoded over the agent socket; on the direct
   listener they are buffered up to 32 MiB. This is fine for typical UI/API traffic but not optimized
   for large uploads.
-- The mobile in-app DSH sheet ("slide down from top / swipe up from the bottom to return") is now
-  implemented with `webview_flutter`; Android is configured for cleartext HTTP hubs, while iOS ATS
-  exceptions and real-device verification remain outstanding.
+- The mobile in-app DSH sheet opens from the agent bubble with the top-left back button and a
+  transport selector (`自动`/`直连`/`中继`; status `自动（直连）` etc.); the 0.4.2+ top bar has no
+  duplicate right-side close and no bottom swipe bar. Android is configured for cleartext HTTP hubs;
+  iOS ATS exceptions and real-device verification remain outstanding.
+- 0.4.3 adds the managed agent host (above) and host capability reporting; known 0.4.3 follow-ups:
+  no systemd unit/package bin for agent-host, non-ENOENT spawn errors can leave the state at
+  `starting`, SIGTERM during the startup window may orphan children, `dsh_missing` is terminal while
+  UI copy still says auto-retry, host capabilities are real on Linux only, and the legacy manual
+  `--spawn-dsh` path still forwards DSH stderr without redaction. See `design/11-0.4.3-update-record.md`.
