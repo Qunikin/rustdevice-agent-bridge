@@ -4,11 +4,15 @@
 **DeepSeek Harness web UI** of another device through the RustDevice 21122 hub. It is the DSH leg of
 the delegated-control architecture requested for RustDevice:
 
-- `rustdevice-server/agent-server` listens on port **21122** and acts as the device hub;
+- `rustdevice-server` builds the `rustdevice-agent-server` binary, which listens on port **21122** and acts as the device hub;
 - this bridge runs next to the target device's local DSH, registers as `role=dsh`, and carries the
   web UI over the hub connection;
+- optionally, it also serves a token-protected **direct listener** on the LAN/Tailscale
+  (`--direct-listen`, default `0.0.0.0:21123`) and advertises it to the hub, which publishes the
+  candidate URLs and token through `GET /api/dsh`;
 - the RustDevice client (or any authenticated browser) opens
-  `http://<hub>:21122/dsh/<device-id>/` to see the remote DSH UI.
+  `http://<hub>:21122/dsh/<device-id>/` to see the remote DSH UI, or talks to the direct listener
+  when the controller can reach the DSH host directly.
 
 `rustdevice-dsh-bridge/` is its own git repository with a `.gitignore` for Node/runtime output; release files, if any, are collected in the workspace-level `dist/`.
 
@@ -29,6 +33,19 @@ its launch URL) can obtain the browser cookie itself without modifying the DSH p
    which the hub exchanges for an HttpOnly `rustdevice_dsh` relay cookie scoped to `/dsh`, then
    redirects to the clean `/dsh/<id>/` URL. Browser cookies and the DSH launch token are never
    forwarded to each other.
+5. If the direct listener is enabled, the bridge sends
+   `{"type":"register","direct":{"hosts":["..."],"port":21123,"token":"..."}}` immediately after every
+   hub WebSocket open (including reconnects); when the direct listener is disabled or could not bind,
+   it sends `"direct":null` instead so the hub clears any stale advertisement. The hub stores this only
+   on the device's `role=dsh` entry and returns it from `GET /api/dsh` as
+   `direct: {urls: ["http://host:port", ...], token}` (Bearer-protected; IPv6 hosts are bracketed in
+   URLs). `/api/devices` and `/health` never include the direct data or token.
+6. Requests to the direct listener mirror the hub relay (`/dsh/<id>/...` and
+   `/dsh/<id>/api/remote.mux`). The direct token may be supplied as `?token=...` on a GET/HEAD
+   navigation: the listener sets an HttpOnly `rustdevice_dsh_direct` cookie scoped to
+   `/dsh/<id>/`, strips `token` from the URL/query, and redirects (302) to the clean path. Without a
+   valid token, cookie or Bearer credential the listener answers 401. The bridge still injects the
+   private DSH cookie and origin, so the direct path never exposes DSH's own credential either.
 
 The DSH UI is served under a trailing-slash path (`/dsh/<id>/`). DSH's index uses `<base href="./">`
 and relative API/WebSocket URLs, which the hub relays by stripping the `/dsh/<id>` prefix. The hub
@@ -36,7 +53,7 @@ does not rewrite HTML or JavaScript.
 
 ## Run
 
-The hub first (see `rustdevice-server/agent-server`), then the bridge on the DSH host:
+The hub first (built with `cargo build --release --bin rustdevice-agent-server` from `rustdevice-server`; see [`rustdevice-server/docs/agent-server.md`](../rustdevice-server/docs/agent-server.md)), then the bridge on the DSH host:
 
 ```bash
 # Option A: attach to an existing DSH process using the startup URL it printed
@@ -59,13 +76,97 @@ node src/bridge.mjs --hub http://127.0.0.1:21122 --token 'hub-secret' \
 associate the bridge with a bubble. The optional hub token can be omitted only when the hub itself
 runs without a token. Put the hub behind TLS/WireGuard or a TLS proxy on untrusted networks.
 
+## Direct listener (LAN/Tailscale P2P)
+
+The direct listener is **on by default** (`--direct-listen auto`): it binds `0.0.0.0:21123`, and if
+21123 is already in use it retries on an ephemeral port and logs the port and URLs it ended up with.
+Use the options below to restrict or disable it:
+
+```bash
+# Disable the direct listener entirely (the hub relay keeps working; hub discovery is cleared)
+node src/bridge.mjs ... --direct-listen off
+
+# Bind only a specific interface (e.g. loopback for local-only access)
+node src/bridge.mjs ... --direct-listen 127.0.0.1:21123
+
+# Advertise explicit hosts instead of relying on auto-detection (repeatable or comma-separated;
+# raw IPv6 addresses are fine and are bracketed by the hub when it builds URLs)
+node src/bridge.mjs ... --direct-advertise 192.168.1.20,tailscale-host --direct-advertise 100.64.1.5
+
+# Use a fixed direct token instead of the random per-run token (16..256 chars, no whitespace)
+node src/bridge.mjs ... --direct-token '<direct-secret>'
+```
+
+How the pieces fit:
+
+- **Hosts**: the advertised list starts with any `--direct-advertise` entries and then adds
+  non-internal IPv4 interfaces (Tailscale/CGNAT `100.64.0.0/10` first, then RFC 1918 LAN, then
+  public) plus `127.0.0.1`, capped at the hub's limit of 8 hosts. Link-local
+  `169.254.0.0/16` and unspecified addresses are skipped. Use `--direct-advertise` to add a DNS
+  name or an IPv6 address that auto-detection does not collect.
+- **Token**: random 24 bytes (base64url) per run unless `--direct-token` is given. It is never
+  printed by the bridge or written to logs; the shared hub token and the DSH launch token are
+  separate secrets. Note that `--direct-token`, like `--token`, is visible in the local process list.
+- **Discovery**: the hub's `GET /api/dsh` (Bearer auth) returns, for each DSH device, an optional
+  `direct` object with `urls` (candidate `http://host:port` base URLs, ready to append `/dsh/<id>/`)
+  and `token`. The direct token is only exposed through this authenticated API; `/api/devices` and
+  `/health` do not contain it. On a dsh disconnect the hub drops the stored direct advertisement.
+- **Client selection semantics (Flutter/controller side)**: try the `direct.urls` first when the
+  controller is on a network where the host is reachable (same LAN or Tailscale), and fall back to
+  the hub relay `<hub>/dsh/<id>/...` when none of the direct URLs answer. `/health` on the direct
+  listener is unauthenticated (`{"ok":true,"service":"rustdevice-dsh-direct",...}`), so it can be
+  used as a quick reachability probe. A direct URL that returns 401 means the token is stale/wrong
+  (e.g. the bridge restarted and rotated its random token) — refresh `/api/dsh` and retry. The direct
+  token is a bearer credential for the whole DSH UI: treat it like the hub token.
+- **Independence**: the direct listener is started before the hub connection and stays up while the
+  bridge reconnects; if the direct listener cannot bind (or its arguments are invalid), the bridge
+  logs the error, continues relaying through the hub, and advertises `direct:null`. If the hub is
+  unreachable, the direct listener is still available on the local network.
+
+Security model for the direct listener:
+
+- It is **plain HTTP/WebSocket** (no TLS). Use it only on a trusted LAN, Tailscale/WireGuard, or a
+  TLS-terminating tunnel; do not expose port 21123 to the public internet.
+- Binding `0.0.0.0` means every interface is reachable; `/health` is public and the DSH relay paths
+  require the per-run token (as query token, HttpOnly cookie, or `Bearer`). Use
+  `--direct-listen 127.0.0.1:<port>` or a private-interface IP to narrow exposure, or
+  `--direct-listen off` to disable the listener completely.
+- The token is compared in constant time; token length/whitespace is validated on startup. A browser
+  that opens `?token=...` gets a 302 to a URL without the token and an HttpOnly, SameSite=Lax cookie
+  scoped to `/dsh/<id>/`; the token is stripped from the query before it reaches DSH. Browser
+  `Cookie`, `Origin`, `Referer` and a matching direct `Authorization` header are not forwarded to
+  DSH; the bridge injects DSH's own cookie and origin. No request/response logs include tokens.
+- There is no rate limiting or TLS on the direct listener; the 192-bit random token is intended to
+  make guessing infeasible. Request bodies are capped at 32 MiB, HTTP upstream requests time out
+  after 30 s, and WebSocket open/relay buffers are bounded.
+- The direct token itself is sent to the hub inside the `register` message over the hub WebSocket.
+  Use `wss://` for the hub connection when that link crosses an untrusted network, since the hub
+  token already travels there too.
+
 ## Verify
 
 ```bash
 node scripts/relay-smoke.mjs http://127.0.0.1:21122 <hub-token> <device-id>  # DSH page/asset/WS
 # agent registration + delegated-control smoke test lives with the hub:
-(cd ../rustdevice-server/agent-server && node scripts/smoke.mjs ws://127.0.0.1:21122 <hub-token>)
+(cd ../rustdevice-server && node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <hub-token>)
 ```
+
+Direct listener checks (use the direct token from `GET /api/dsh`, never a real token in docs):
+
+```bash
+curl -s http://127.0.0.1:21123/health                                             # 200 JSON, no auth
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:21123/dsh/<device-id>/  # 401 without auth
+curl -si 'http://127.0.0.1:21123/dsh/<device-id>/?token=<direct-token>'            # 302 + Set-Cookie, clean Location
+# With the issued rustdevice_dsh_direct cookie:
+curl -s -b 'rustdevice_dsh_direct=<direct-token>' http://127.0.0.1:21123/dsh/<device-id>/  # page
+# WebSocket: ws://127.0.0.1:21123/dsh/<device-id>/api/remote.mux with ?token= or the cookie
+```
+
+`GET http://127.0.0.1:21122/api/dsh` (Bearer hub token) lists each DSH bridge's optional `direct`
+object; that is where a controller discovers the direct URLs and token. A local end-to-end check can
+use a stub DSH origin (cookie exchange on `?token=...`) plus the hub and bridge to exercise
+registration, `?token=`→cookie redirect, HTTP proxying and WebSocket relaying without touching a real
+DSH.
 
 For full UI rendering, load `http://127.0.0.1:21122/dsh/<device-id>/?token=<hub-token>` in a
 browser; the hub redirects to the clean `/dsh/<device-id>/` path. In this workspace a headless
@@ -79,15 +180,23 @@ favicon/apple-touch icons) through without a relay cookie.
 
 - The bridge is a **DSH presence + web relay**. Delegated RustDesk control is also wired: the
   RustDevice client consumes `control_request` (desktop target) and sends delegated requests from
-  bubble drags; delegated links are optimistic because the hub does not track session lifetimes.
+  bubble drags. The hub tracks `started`/`ended`/`failed`/`unsupported` results, exposes
+  `/api/delegated` for coordinator reconnect recovery, and ends sessions when the target disconnects.
 - The RustDevice client now polls `/api/dsh`, shows agent bubbles for registered devices, and opens
   the relay URL from the bubble in the default browser. The desktop **Settings > General** page has a
   **RustDevice DSH relay** card for the hub URL and token. That wiring still needs end-to-end
   verification on a built desktop client (the current environment cannot compile the full app).
-- The relay is HTTP + the single DSH `/api/remote.mux` WebSocket. DSH terminal or future WebSocket
-  endpoints outside that path are not proxied yet.
-- In-flight request bodies are buffered and base64-encoded over the agent socket; this is fine for
-  typical UI/API traffic but not optimized for large uploads.
+- The hub relay is HTTP + the single DSH `/api/remote.mux` WebSocket; other DSH WebSocket endpoints
+  outside that path are not relayed through the hub yet. The direct listener accepts WebSocket
+  upgrades on any path under `/dsh/<id>/`, so a direct-capable client can reach additional DSH
+  WebSocket endpoints when it uses the direct URL.
+- Direct traffic is plain HTTP/WebSocket and the direct listener is **enabled by default** on
+  `0.0.0.0:21123`. Disable it with `--direct-listen off`, bind it to a private interface, or keep
+  the network on trusted LAN/Tailscale/WireGuard. The direct token is only as private as `/api/dsh`
+  and the hub link; run the hub with a token and put untrusted hub links behind TLS/VPN.
+- In-flight request bodies are buffered and base64-encoded over the agent socket; on the direct
+  listener they are buffered up to 32 MiB. This is fine for typical UI/API traffic but not optimized
+  for large uploads.
 - The mobile in-app DSH sheet ("slide down from top / swipe up from the bottom to return") is now
   implemented with `webview_flutter`; Android is configured for cleartext HTTP hubs, while iOS ATS
   exceptions and real-device verification remain outstanding.

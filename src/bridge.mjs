@@ -12,12 +12,19 @@
 // - The controller reaches the UI through `<hub>/dsh/<device-id>/`; the hub protects that path with
 //   the shared hub token and its own relay cookie. Remote browser requests are then proxy-authenticated
 //   by the bridge, so the DSH launch token is not exposed to controllers.
+// - Optionally (`--direct-listen`, default `auto`) the bridge also serves the same `/dsh/<id>/...`
+//   proxy on a direct listener for controllers on the LAN/Tailscale network, protected by a separate
+//   per-run token (wrapped in an HttpOnly cookie after `?token=`). The hub is told about it via a
+//   `register` message on every hub connection.
 
 import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 import process from 'node:process';
 
-const VERSION = '0.1.0';
+import { startDirectServer } from './direct.mjs';
+
+const VERSION = '0.2.0';
+const WS_OPEN_TIMEOUT_MS = 10000;
 const HOP_BY_HOP = new Set([
   'connection',
   'keep-alive',
@@ -32,7 +39,8 @@ const HOP_BY_HOP = new Set([
 function usage() {
   console.log(`rustdevice-dsh-bridge ${VERSION}
 
-Expose a local DeepSeek Harness web UI through a RustDevice 21122 hub.
+Expose a local DeepSeek Harness web UI through a RustDevice 21122 hub, optionally with an additional
+direct listener for controllers on the same LAN/Tailscale network.
 
 USAGE:
   node src/bridge.mjs --hub <url> --token <hub-token> --device-id <id> [options]
@@ -47,16 +55,36 @@ OPTIONS:
   --dsh-origin <url>   Local DSH origin when using --dsh-token (default http://127.0.0.1:3080)
   --spawn-dsh          Start \`dsh web --no-open --host 127.0.0.1 --port 0\` and use its launch URL
   --dsh-command <cmd>  DSH executable for --spawn-dsh (default: dsh)
+  --direct-listen <spec>
+                       Direct listener: "auto" (default; 0.0.0.0:21123, ephemeral fallback when
+                       busy), "off", or host:port
+  --direct-advertise <hosts>
+                       Additional host/IP(s) to advertise for direct access; repeatable or
+                       comma-separated (auto-detected LAN/Tailscale IPv4 interfaces and 127.0.0.1
+                       are always included)
+  --direct-token <token>
+                       Direct listener token, 16..256 characters (default: random per run)
   -h, --help           Show this help
 
 The local DSH must be reachable by the bridge. With --spawn-dsh the bridge owns the DSH process and
 recreates it when the launch token is no longer valid. Without it, pass --dsh-url/--dsh-token; a
 DSH restart changes the token and requires restarting the bridge.
+
+The direct listener is plain HTTP/WebSocket protected by its token (a query token is exchanged for
+an HttpOnly cookie; Bearer is also accepted). Use it only on trusted LAN/Tailscale links, bind it to
+a private interface when possible, and pass --direct-listen off to disable it. Tokens are never
+printed.
 `);
 }
 
 function parseArgs(argv) {
-  const args = { spawnDsh: false, dshOrigin: 'http://127.0.0.1:3080', dshCommand: 'dsh' };
+  const args = {
+    spawnDsh: false,
+    dshOrigin: 'http://127.0.0.1:3080',
+    dshCommand: 'dsh',
+    directListen: 'auto',
+    directAdvertise: [],
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const option = argv[i];
     switch (option) {
@@ -92,6 +120,30 @@ function parseArgs(argv) {
       case '--dsh-command':
         args.dshCommand = argv[++i];
         break;
+      case '--direct-listen': {
+        const value = argv[++i];
+        if (value === undefined || value === '') {
+          throw new Error('--direct-listen requires a value (auto, off or host:port)');
+        }
+        args.directListen = value;
+        break;
+      }
+      case '--direct-advertise': {
+        const value = argv[++i];
+        if (value === undefined || value === '') {
+          throw new Error('--direct-advertise requires a host');
+        }
+        args.directAdvertise.push(value);
+        break;
+      }
+      case '--direct-token': {
+        const value = argv[++i];
+        if (value === undefined || value.trim() === '') {
+          throw new Error('--direct-token requires a non-empty value');
+        }
+        args.directToken = value;
+        break;
+      }
       default:
         throw new Error(`unknown argument: ${option}`);
     }
@@ -117,6 +169,19 @@ function normalizeOrigin(raw) {
     throw new Error(`DSH origin must be http(s): ${raw}`);
   }
   return `${url.protocol}//${url.host}`;
+}
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(message);
+      error.code = 'E_TIMEOUT';
+      reject(error);
+    }, ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 class DshAuth {
@@ -219,7 +284,10 @@ class DshAuth {
 
   async openWebSocket(path) {
     const cookie = await this.ensureCookie();
-    const url = new URL(path, this.origin);
+    // Anchor the upstream URL at the configured DSH origin. `new URL(path, origin)` would treat a
+    // leading `//host/...` path as protocol-relative and could send the DSH cookie to another host.
+    const rawPath = typeof path === 'string' && path.length ? path : '/';
+    const url = new URL(`${this.origin}${rawPath.startsWith('/') ? '' : '/'}${rawPath}`);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     return new WebSocket(url.href, {
       headers: {
@@ -304,7 +372,19 @@ class DshSpawner {
   }
 }
 
-function connectHub(args, auth, spawner) {
+function registerPayload(direct) {
+  if (!direct) return JSON.stringify({ type: 'register', direct: null });
+  return JSON.stringify({
+    type: 'register',
+    direct: {
+      hosts: direct.hosts,
+      port: direct.port,
+      token: direct.token,
+    },
+  });
+}
+
+function connectHub(args, auth, direct) {
   const hubUrl = new URL('/ws/agent', args.hub);
   hubUrl.protocol = hubUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   hubUrl.searchParams.set('device_id', args.deviceId);
@@ -314,10 +394,16 @@ function connectHub(args, auth, spawner) {
 
   let retryDelay = 500;
   let stopped = false;
+  let retryTimer = null;
+  let currentSocket = null;
   const wsSessions = new Map();
+  const registration = registerPayload(direct);
 
   function closeAllSessions() {
     for (const entry of wsSessions.values()) {
+      // Mark pending opens as closed so they cannot attach to an upstream that outlives the hub
+      // connection (otherwise a reconnect would leak the previous DSH WebSocket).
+      entry.closed = true;
       try {
         entry.ws?.close(1001, 'bridge reconnecting');
       } catch (_) {}
@@ -352,14 +438,19 @@ function connectHub(args, auth, spawner) {
   function handleWsOpen(message, socket) {
     const session = { ws: null, closed: false };
     wsSessions.set(message.requestId, session);
-    auth.openWebSocket(message.path).then((ws) => {
-      if (session.closed) {
-        ws.close();
+    const opening = auth.openWebSocket(message.path);
+    withTimeout(opening, WS_OPEN_TIMEOUT_MS, 'DSH WebSocket open timed out').then((ws) => {
+      if (session.closed || socket.readyState !== WebSocket.OPEN) {
+        wsSessions.delete(message.requestId);
+        try {
+          ws.close();
+        } catch (_) {}
         return;
       }
       session.ws = ws;
       ws.binaryType = 'arraybuffer';
       ws.addEventListener('open', () => {
+        if (session.closed) return;
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'ws_opened', requestId: message.requestId }));
         }
@@ -385,6 +476,7 @@ function connectHub(args, auth, spawner) {
       });
       ws.addEventListener('close', (event) => {
         wsSessions.delete(message.requestId);
+        if (session.closed) return;
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({
             type: 'ws_close',
@@ -395,6 +487,7 @@ function connectHub(args, auth, spawner) {
         }
       });
       ws.addEventListener('error', () => {
+        if (session.closed) return;
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({
             type: 'ws_error',
@@ -404,7 +497,17 @@ function connectHub(args, auth, spawner) {
         }
       });
     }).catch((error) => {
+      // A WebSocket that finishes opening after the timeout must not stay alive unattached.
+      opening.then(
+        (late) => {
+          try {
+            late.close();
+          } catch (_) {}
+        },
+        () => {},
+      );
       wsSessions.delete(message.requestId);
+      if (session.closed) return;
       if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({
           type: 'ws_error',
@@ -418,12 +521,25 @@ function connectHub(args, auth, spawner) {
   function connect() {
     if (stopped) return;
     const socket = new WebSocket(hubUrl.href);
-    let opened = false;
+    currentSocket = socket;
 
     socket.addEventListener('open', () => {
-      opened = true;
       retryDelay = 500;
       console.log(`[bridge] connected to hub as ${args.deviceId} (${args.name})`);
+      try {
+        socket.send(registration);
+        if (direct) {
+          console.log(
+            `[bridge] registered direct listener hosts=${direct.hosts.join(',')} port=${direct.port}`,
+          );
+        } else {
+          console.log('[bridge] registered direct listener disabled');
+        }
+      } catch (error) {
+        console.error(
+          `[bridge] failed to send direct registration: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     });
 
     socket.addEventListener('message', (event) => {
@@ -459,8 +575,13 @@ function connectHub(args, auth, spawner) {
         }
         case 'ws_close': {
           const session = wsSessions.get(message.requestId);
-          session?.ws?.close(1000);
-          wsSessions.delete(message.requestId);
+          if (session) {
+            session.closed = true;
+            try {
+              session.ws?.close(1000);
+            } catch (_) {}
+            wsSessions.delete(message.requestId);
+          }
           break;
         }
         default:
@@ -469,10 +590,14 @@ function connectHub(args, auth, spawner) {
     });
 
     socket.addEventListener('close', (event) => {
+      if (currentSocket === socket) currentSocket = null;
       closeAllSessions();
       if (stopped) return;
       console.log(`[bridge] hub connection closed code=${event.code}; reconnecting in ${retryDelay}ms`);
-      setTimeout(connect, retryDelay);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, retryDelay);
       retryDelay = Math.min(retryDelay * 2, 10000);
     });
 
@@ -487,7 +612,16 @@ function connectHub(args, auth, spawner) {
     start: connect,
     stop() {
       stopped = true;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      const socket = currentSocket;
+      currentSocket = null;
       closeAllSessions();
+      try {
+        socket?.close(1000, 'bridge shutting down');
+      } catch (_) {}
     },
   };
 }
@@ -511,10 +645,31 @@ async function main() {
     await auth.ensureCookie();
   }
 
-  const hub = connectHub(args, auth, spawner);
+  let direct = null;
+  try {
+    direct = await startDirectServer({ ...args, version: VERSION }, auth);
+    if (direct) {
+      console.log(`[bridge] direct listener ready: ${direct.urls.join(', ')}`);
+    } else {
+      console.log('[bridge] direct listener disabled');
+    }
+  } catch (error) {
+    // A direct listener failure must never stop the hub relay.
+    console.error(
+      `[bridge] direct listener disabled: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const hub = connectHub(args, auth, direct);
   hub.start();
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      direct?.close();
+    } catch (_) {}
     hub.stop();
     if (spawner) await spawner.stop();
     process.exit(0);
