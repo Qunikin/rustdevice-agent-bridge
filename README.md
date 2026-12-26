@@ -2,7 +2,7 @@
 
 `rustdevice-dsh-bridge` is a dependency-free Node project that lets a controller open the
 **DeepSeek Harness web UI** of another device through the RustDevice 21122 hub. It is the DSH leg of
-the delegated-control architecture requested for RustDevice. Current version: **0.3.0** (ships with RustDevice 0.4.3-beta).
+the delegated-control architecture requested for RustDevice. Current version: **0.4.0** (ships with RustDevice 0.5.0-beta).
 
 - `rustdevice-server` builds the `rustdevice-agent-server` binary, which listens on port **21122** and acts as the device hub;
 - this bridge runs next to the target device's local DSH, registers as `role=dsh`, and carries the
@@ -106,7 +106,7 @@ node src/agent-host.mjs --once --external-port 3080
   `--mode`, `--external-port` override). State `--state-file <path>` (default
   `~/.local/state/rustdevice/dsh-agent-state.json`, `0600`, atomic write) with `state`
   (`starting|managed|external_detected|dsh_missing|error`), `mode`, `pid` (bridge), `dshPid`, `port`,
-  `since`, `lastError`, `version` (`0.4.3-agent`), `externalDetected`, `externalPort`, `updated_at`.
+  `since`, `lastError`, `version` (`0.5.0-agent`; 0.4.3 reported `0.4.3-agent`), `externalDetected`, `externalPort`, `updated_at`.
   `--status` prints that state (no secrets); `--once` does a single external probe.
 - **Supervision**: DSH exit/start timeout (60s) restarts after 1s, then 2s; the third consecutive
   failure becomes terminal `state=error` (bridge stopped; process kept for status/probe/SIGTERM;
@@ -124,16 +124,29 @@ node src/agent-host.mjs --once --external-port 3080
   them over `agent_status`; the hub exposes them on `GET /api/dsh` as `agent` (frozen 7 keys) and
   `host_capabilities` (object or null), while `capabilities: ["dsh"]` remains unchanged. Old hubs
   ignore `agent_status`; old bridges simply omit `agent` and send `host_capabilities: null`.
+- **0.5.0 (0.4.0) changes**: `AGENT_VERSION` is `0.5.0-agent`; P2-1: any spawn `error` (not only
+  ENOENT/EACCES) now clears/backs off or enters a terminal state; P2-2: SIGINT/SIGTERM handlers are
+  registered before managed children start; P2-3: `dsh_missing` is no longer terminal—`dshRetryMs`
+  (default 10000 ms; `--dsh-retry-ms 100..60000`) re-checks `executableAvailable` and resumes managed
+  startup once the binary appears; P2-6: `package.json` declares bins `rustdevice-dsh-bridge`
+  (`src/bridge.mjs`) and `rustdevice-dsh-agent` (`src/agent-host.mjs`), with `npm run agent`; P2-7:
+  legacy `--spawn-dsh` stderr/child diagnostics are redacted like the managed path; `MAX_ERROR_CHARS
+  = 512` caps diagnostic strings; P3: `normalizeUpstreamPath`/direct/hub reject leading-`/` paths
+  containing `//`, `@`, or `\` with 404 (current DSH does not use Vite-style `/@` assets); hub-side
+  `host_capabilities` strict schema-1 + `lastError`/`version` sanitization/whitelist (see
+  `rustdevice-server/docs/agent-server.md`).
 - **Not provided**: no systemd unit/installer yet (run it under your own supervisor/user service);
   no process takeover of an existing 3080 (use `external` detection or restart with managed mode
-  after confirming); no automatic DSH installation. `package.json` still only declares the bridge
-  `bin`; run `node src/agent-host.mjs` explicitly (packaging/bin is a known P2 follow-up).
+  after confirming); no automatic DSH installation. `package.json` now declares
+  `rustdevice-dsh-bridge` and `rustdevice-dsh-agent` bins (`node src/agent-host.mjs` / `npm run
+  agent`); packaging is still manual (no installer/service unit).
 - **Platform note**: `host_capabilities` probing is real on Linux (Sunshine presence/systemd-user
   state, GNOME ScreenCast portal capabilities); Windows is an interface placeholder and macOS/Android
-  report `unsupported` in 0.4.3. `virtual_display.available` is always false in 0.4.3 (no VDD creation).
-- See `design/11-0.4.3-update-record.md` in the workspace for the full 0.4.3 contract, spikes
-  (`r73_dsh_spike.md`, `r73_real_spike.md`) and P2 backlog (startup/SIGTERM windows, `dsh_missing`
-  retry wording, legacy `--spawn-dsh` stderr redaction).
+  report `unsupported` in 0.5.0. `virtual_display.available` is always false in 0.5.0 (no VDD
+  creation; only probe/guidance). `executableAvailable` for `dsh_missing` re-checks is POSIX-only
+  (`PATH` split on `:`, `X_OK`), so Windows/macOS behavior is unverified (P2-4).
+- See `design/11-0.4.3-update-record.md` for the 0.4.3 contract/spikes and
+  `design/12-0.5.0-update-record.md` for the 0.5.0 bridge/agent-host changes and P2/P3 backlog.
 
 ## Direct listener (LAN/Tailscale P2P)
 
@@ -269,8 +282,13 @@ favicon/apple-touch icons) through without a relay cookie.
   transport selector (`自动`/`直连`/`中继`; status `自动（直连）` etc.); the 0.4.2+ top bar has no
   duplicate right-side close and no bottom swipe bar. Android is configured for cleartext HTTP hubs;
   iOS ATS exceptions and real-device verification remain outstanding.
-- 0.4.3 adds the managed agent host (above) and host capability reporting; known 0.4.3 follow-ups:
-  no systemd unit/package bin for agent-host, non-ENOENT spawn errors can leave the state at
-  `starting`, SIGTERM during the startup window may orphan children, `dsh_missing` is terminal while
-  UI copy still says auto-retry, host capabilities are real on Linux only, and the legacy manual
-  `--spawn-dsh` path still forwards DSH stderr without redaction. See `design/11-0.4.3-update-record.md`.
+- 0.5.0 (bridge 0.4.0) fixes the 0.4.3 agent-host P2-1/P2-2/P2-3/P2-6/P2-7 items: spawn errors no
+  longer leave the state at `starting`, signal handlers are installed before children start,
+  `dsh_missing` auto-retries (`dshRetryMs`/`--dsh-retry-ms`), package bins exist, and legacy
+  `--spawn-dsh` stderr is redacted. Remaining known limits: `executableAvailable` is POSIX-only
+  (Windows/macOS unverified); `dsh_missing` `lastError` still includes the configured `dshCommand` in
+  local state (0600; hub redacts paths); legacy manual `--token`/`--dsh-url`/`--dsh-token` argv remains
+  visible in process lists (use agent-host/stdin); `--hub-token-stdin` on agent-host itself is not
+  separately tested; L4 WebView 401 handling is unit-tested only (on-device per r75); host
+  capabilities are real on Linux only; no systemd unit/installer. See
+  `design/12-0.5.0-update-record.md`.
