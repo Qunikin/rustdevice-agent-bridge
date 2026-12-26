@@ -16,15 +16,27 @@
 //   proxy on a direct listener for controllers on the LAN/Tailscale network, protected by a separate
 //   per-run token (wrapped in an HttpOnly cookie after `?token=`). The hub is told about it via a
 //   `register` message on every hub connection.
+// - Secrets can be passed on stdin (`--hub-token-stdin`, `--dsh-url-stdin`) or in the environment
+//   (`RUSTDEVICE_HUB_TOKEN`, `RUSTDEVICE_DSH_URL`) so they never appear in argv; the legacy
+//   `--token`/`--dsh-url` flags remain for manual use. An optional agent-host state file
+//   (`--agent-status-file`) and host-capabilities file (`--capabilities-file`) are forwarded to the
+//   hub as non-sensitive `agent_status` messages.
 
 import { spawn } from 'node:child_process';
-import { basename } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 
 import { startDirectServer } from './direct.mjs';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const WS_OPEN_TIMEOUT_MS = 10000;
+const AGENT_POLL_MS = 1000;
+const AGENT_STATES = new Set(['managed', 'starting', 'external_detected', 'dsh_missing', 'error']);
+const AGENT_MODES = new Set(['managed', 'external']);
+const SENSITIVE_TEXT = /token[=:]|bearer\s|:\/\//i;
 const HOP_BY_HOP = new Set([
   'connection',
   'keep-alive',
@@ -55,6 +67,14 @@ OPTIONS:
   --dsh-origin <url>   Local DSH origin when using --dsh-token (default http://127.0.0.1:3080)
   --spawn-dsh          Start \`dsh web --no-open --host 127.0.0.1 --port 0\` and use its launch URL
   --dsh-command <cmd>  DSH executable for --spawn-dsh (default: dsh)
+  --hub-token-stdin    Read the hub token from stdin instead of --token (keeps argv clean)
+  --dsh-url-stdin      Read the DSH launch URL from stdin (after the hub token line when both
+                       --hub-token-stdin and --dsh-url-stdin are given)
+  --agent-status-file <path>
+                       Agent-host state file forwarded to the hub as agent_status (non-sensitive)
+  --capabilities-file <path>
+                       Host capabilities JSON forwarded to the hub (default
+                       $XDG_STATE_HOME/rustdevice/host-capabilities.json)
   --direct-listen <spec>
                        Direct listener: "auto" (default; 0.0.0.0:21123, ephemeral fallback when
                        busy), "off", or host:port
@@ -74,7 +94,95 @@ The direct listener is plain HTTP/WebSocket protected by its token (a query toke
 an HttpOnly cookie; Bearer is also accepted). Use it only on trusted LAN/Tailscale links, bind it to
 a private interface when possible, and pass --direct-listen off to disable it. Tokens are never
 printed.
+
+Secrets without argv exposure: --hub-token-stdin reads the hub token from the first stdin line;
+--dsh-url-stdin reads the DSH launch URL from the next stdin line (order: hub token, then DSH URL
+when both are given). RUSTDEVICE_HUB_TOKEN and RUSTDEVICE_DSH_URL are accepted as environment
+fallbacks. --token/--dsh-url/--dsh-token remain for manual use but are visible in the process list.
 `);
+}
+
+function defaultCapabilitiesPath() {
+  if (process.env.RUSTDEVICE_HOST_CAPABILITIES_FILE) {
+    return process.env.RUSTDEVICE_HOST_CAPABILITIES_FILE;
+  }
+  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+  return join(stateHome, 'rustdevice', 'host-capabilities.json');
+}
+
+function readJsonFile(path) {
+  if (!path) return null;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+// Maps the agent-host state file to the frozen `/api/dsh` `agent` shape. Never forwards tokens,
+// URLs or paths; unknown/invalid values become null so the hub ignores them instead of guessing.
+function mapAgentStatus(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!AGENT_STATES.has(raw.state) || !AGENT_MODES.has(raw.mode)) return null;
+  const since = Number.isInteger(raw.since) && raw.since >= 0 ? raw.since : null;
+  if (since === null) return null;
+  let lastError = typeof raw.lastError === 'string' ? raw.lastError.trim() : '';
+  if (!lastError || lastError.length > 240 || SENSITIVE_TEXT.test(lastError)) lastError = '';
+  const version =
+    typeof raw.version === 'string' && raw.version.trim()
+      ? raw.version.trim().slice(0, 64)
+      : VERSION;
+  const externalDetected = raw.externalDetected === true;
+  const rawPort = raw.port ?? raw.dshPort;
+  const dshPort =
+    Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : null;
+  return {
+    state: raw.state,
+    mode: raw.mode,
+    since,
+    lastError: lastError || null,
+    version,
+    externalDetected,
+    dshPort,
+  };
+}
+
+function buildAgentStatusPayload(args) {
+  const payload = { type: 'agent_status' };
+  let has = false;
+  if (args.agentStatusFile) {
+    payload.agent = mapAgentStatus(readJsonFile(args.agentStatusFile));
+    has = true;
+  }
+  if (args.capabilitiesFile) {
+    const document = readJsonFile(args.capabilitiesFile);
+    payload.hostCapabilities =
+      document && typeof document === 'object' && !Array.isArray(document) ? document : null;
+    has = true;
+  }
+  return has ? JSON.stringify(payload) : null;
+}
+
+async function readSecretStdin(needHubToken, needDshUrl) {
+  const count = (needHubToken ? 1 : 0) + (needDshUrl ? 1 : 0);
+  if (!count) return [];
+  if (process.stdin.isTTY) {
+    throw new Error('--hub-token-stdin/--dsh-url-stdin require piped stdin');
+  }
+  const lines = [];
+  const reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    for await (const line of reader) {
+      lines.push(line);
+      if (lines.length >= count) break;
+    }
+  } finally {
+    reader.close();
+  }
+  if (lines.length < count) {
+    throw new Error('stdin did not provide the required secret lines');
+  }
+  return lines;
 }
 
 function parseArgs(argv) {
@@ -84,6 +192,10 @@ function parseArgs(argv) {
     dshCommand: 'dsh',
     directListen: 'auto',
     directAdvertise: [],
+    hubTokenStdin: false,
+    dshUrlStdin: false,
+    agentStatusFile: null,
+    capabilitiesFile: defaultCapabilitiesPath(),
   };
   for (let i = 0; i < argv.length; i += 1) {
     const option = argv[i];
@@ -120,6 +232,28 @@ function parseArgs(argv) {
       case '--dsh-command':
         args.dshCommand = argv[++i];
         break;
+      case '--hub-token-stdin':
+        args.hubTokenStdin = true;
+        break;
+      case '--dsh-url-stdin':
+        args.dshUrlStdin = true;
+        break;
+      case '--agent-status-file': {
+        const value = argv[++i];
+        if (value === undefined || value === '') {
+          throw new Error('--agent-status-file requires a path');
+        }
+        args.agentStatusFile = value;
+        break;
+      }
+      case '--capabilities-file': {
+        const value = argv[++i];
+        if (value === undefined || value === '') {
+          throw new Error('--capabilities-file requires a path');
+        }
+        args.capabilitiesFile = value;
+        break;
+      }
       case '--direct-listen': {
         const value = argv[++i];
         if (value === undefined || value === '') {
@@ -153,11 +287,25 @@ function parseArgs(argv) {
     args.deviceId = basename(process.env.HOSTNAME ?? 'rustdevice-dsh');
   }
   args.name ||= args.deviceId;
-  if (args.spawnDsh && (args.dshUrl || args.dshToken)) {
-    throw new Error('use either --spawn-dsh or --dsh-url/--dsh-token, not both');
+  if (args.hubTokenStdin && args.token) {
+    throw new Error('use either --token or --hub-token-stdin, not both');
   }
-  if (!args.spawnDsh && !args.dshUrl && !args.dshToken) {
-    throw new Error('one of --spawn-dsh, --dsh-url or --dsh-token is required');
+  if (args.dshUrlStdin && (args.dshUrl || args.dshToken)) {
+    throw new Error('use either --dsh-url/--dsh-token or --dsh-url-stdin, not both');
+  }
+  if (!args.token && !args.hubTokenStdin && process.env.RUSTDEVICE_HUB_TOKEN) {
+    args.token = process.env.RUSTDEVICE_HUB_TOKEN;
+  }
+  if (!args.dshUrl && !args.dshToken && !args.dshUrlStdin && process.env.RUSTDEVICE_DSH_URL) {
+    args.dshUrl = process.env.RUSTDEVICE_DSH_URL;
+  }
+  if (args.spawnDsh && (args.dshUrl || args.dshToken || args.dshUrlStdin)) {
+    throw new Error('use either --spawn-dsh or --dsh-url/--dsh-token/--dsh-url-stdin, not both');
+  }
+  if (!args.spawnDsh && !args.dshUrl && !args.dshToken && !args.dshUrlStdin) {
+    throw new Error(
+      'one of --spawn-dsh, --dsh-url, --dsh-token or --dsh-url-stdin is required',
+    );
   }
   args.hub = args.hub.replace(/\/+$/, '');
   return args;
@@ -166,7 +314,8 @@ function parseArgs(argv) {
 function normalizeOrigin(raw) {
   const url = new URL(raw);
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error(`DSH origin must be http(s): ${raw}`);
+    // Never echo `raw`: a DSH launch URL may contain the per-process token.
+    throw new Error('DSH origin must be http(s)');
   }
   return `${url.protocol}//${url.host}`;
 }
@@ -298,6 +447,21 @@ class DshAuth {
   }
 }
 
+// A DSH child spawned by the legacy `--spawn-dsh` path must not inherit RustDevice config/secrets
+// (hub token, DSH launch URL) or session pointers; the manual flags/stdin are the only carriers.
+function sanitizedDshEnv(base = process.env) {
+  const env = { ...base };
+  delete env.DSH_PROFILE_DIR;
+  delete env.DSH_WEB_URL;
+  delete env.DSH_SESSION_ID;
+  for (const key of Object.keys(env)) {
+    if (/^RUSTDEVICE_/i.test(key) || /^DSH_.*(TOKEN|SECRET|PASSWORD|URL)/i.test(key)) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
 class DshSpawner {
   constructor(args) {
     this.args = args;
@@ -318,7 +482,7 @@ class DshSpawner {
       const child = spawn(
         this.args.dshCommand,
         ['web', '--no-open', '--host', '127.0.0.1', '--port', '0'],
-        { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+        { env: sanitizedDshEnv(), stdio: ['ignore', 'pipe', 'pipe'] },
       );
       this.child = child;
       console.log(`[bridge] started DSH process pid=${child.pid}`);
@@ -398,6 +562,24 @@ function connectHub(args, auth, direct) {
   let currentSocket = null;
   const wsSessions = new Map();
   const registration = registerPayload(direct);
+  let lastAgentStatus = null;
+  let agentTimer = null;
+
+  // Forwards the agent-host state and host-capabilities files as `agent_status` messages. The
+  // payload is derived only from the whitelisted non-sensitive fields; secrets from params are
+  // never included. Sends on every hub open and whenever the derived payload changes.
+  function sendAgentStatus(force = false) {
+    if (!args.agentStatusFile && !args.capabilitiesFile) return;
+    const payload = buildAgentStatusPayload(args);
+    if (!payload) return;
+    const socket = currentSocket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (!force && payload === lastAgentStatus) return;
+    lastAgentStatus = payload;
+    try {
+      socket.send(payload);
+    } catch (_) {}
+  }
 
   function closeAllSessions() {
     for (const entry of wsSessions.values()) {
@@ -540,6 +722,7 @@ function connectHub(args, auth, direct) {
           `[bridge] failed to send direct registration: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      sendAgentStatus(true);
     });
 
     socket.addEventListener('message', (event) => {
@@ -609,12 +792,22 @@ function connectHub(args, auth, direct) {
   }
 
   return {
-    start: connect,
+    start() {
+      connect();
+      if ((args.agentStatusFile || args.capabilitiesFile) && !agentTimer) {
+        agentTimer = setInterval(() => sendAgentStatus(false), AGENT_POLL_MS);
+        agentTimer.unref?.();
+      }
+    },
     stop() {
       stopped = true;
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
+      }
+      if (agentTimer) {
+        clearInterval(agentTimer);
+        agentTimer = null;
       }
       const socket = currentSocket;
       currentSocket = null;
@@ -633,6 +826,28 @@ async function main() {
   } catch (error) {
     console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(2);
+  }
+
+  if (args.hubTokenStdin || args.dshUrlStdin) {
+    try {
+      const lines = await readSecretStdin(args.hubTokenStdin, args.dshUrlStdin);
+      let index = 0;
+      if (args.hubTokenStdin) {
+        args.token = lines[index++].trim();
+        args.hubTokenStdin = false;
+        if (!args.token) throw new Error('stdin hub token is empty');
+      }
+      if (args.dshUrlStdin) {
+        args.dshUrl = lines[index++].trim();
+        args.dshUrlStdin = false;
+        if (!args.dshUrl) throw new Error('stdin DSH launch URL is empty');
+      }
+    } catch (error) {
+      console.error(
+        `rustdevice-dsh-bridge: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      process.exit(2);
+    }
   }
 
   const spawner = args.spawnDsh ? new DshSpawner(args) : null;
