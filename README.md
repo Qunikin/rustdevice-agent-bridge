@@ -54,6 +54,27 @@ The DSH UI is served under a trailing-slash path (`/dsh/<id>/`). DSH's index use
 and relative API/WebSocket URLs, which the hub relays by stripping the `/dsh/<id>` prefix. The hub
 does not rewrite HTML or JavaScript.
 
+## Source layout
+
+Entry points are unchanged (`node src/bridge.mjs ...`, `node src/agent-host.mjs ...`); internal modules
+are grouped by responsibility (no third-party dependencies, pure Node ESM):
+
+- `src/agent-host.mjs` — agent-host CLI entry; `src/agent/`: `args.mjs` (CLI/usage), `config.mjs` +
+  `fs.mjs` (config/0600 writes), `log.mjs` (redaction), `probe.mjs` (read-only external-DSH probe),
+  `process.mjs` (executable probe, exit wait, bridge path), `supervisor.mjs` (managed DSH/bridge
+  lifecycle and state), `once.mjs` (`--once`).
+- `src/bridge.mjs` — bridge CLI entry and compatibility exports (`DshAuth`, `DshSpawner`,
+  `normalizeUpstreamPath`, `redactDiagnostic`); `src/bridge/`: `args.mjs` (CLI/usage),
+  `constants.mjs`, `auth.mjs` (DSH cookie/upstream auth), `spawner.mjs` (legacy `--spawn-dsh`),
+  `hub.mjs` (hub relay/reconnect), `agent-status.mjs` (`agent_status` mapping), `secrets.mjs` (stdin
+  secrets), `main.mjs` (lifecycle).
+- `src/direct.mjs` — direct-listener facade (`directHosts`, `startDirectServer`); `src/direct/`:
+  `constants.mjs`, `auth.mjs` (token/cookie/query/listen), `http.mjs` (HTTP proxy), `ws.mjs`
+  (WebSocket relay), `server.mjs` (bind/close/health state).
+- `src/lib/` — shared helpers: `env.mjs` (child env hygiene), `timeout.mjs` (`withTimeout`),
+  `upstream-path.mjs` (`normalizeUpstreamPath`/unsafe-path predicate).
+- `scripts/relay-smoke.mjs` — relay smoke; `test/` — dependency-free `node --test` module checks.
+
 ## Run
 
 The hub first (built with `cargo build --release --bin rustdevice-agent-server` from `rustdevice-server`; see [`rustdevice-server/docs/agent-server.md`](../rustdevice-server/docs/agent-server.md)), then the bridge on the DSH host:
@@ -228,6 +249,8 @@ Security model for the direct listener:
 
 ```bash
 node scripts/relay-smoke.mjs http://127.0.0.1:21122 <hub-token> <device-id>  # DSH page/asset/WS
+# module checks for the split bridge/agent-host/direct modules (no dependencies):
+node --test test/
 # agent registration + delegated-control smoke test lives with the hub:
 (cd ../rustdevice-server && node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <hub-token>)
 ```
