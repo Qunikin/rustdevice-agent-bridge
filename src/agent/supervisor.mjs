@@ -15,6 +15,8 @@ import { addSecret, log, logError, nowSec, redact, sanitizeError } from './log.m
 import { BRIDGE_PATH, executableAvailable, waitForExit } from './process.mjs';
 import { probeExternalPorts } from './probe.mjs';
 import { sanitizedChildEnv } from '../lib/env.mjs';
+import { buildAgents, dshStateFromHostState } from '../agents/catalog.mjs';
+import { probeCodex } from '../agents/codex-probe.mjs';
 
 export class AgentHost {
   constructor(config) {
@@ -46,6 +48,24 @@ export class AgentHost {
     this.probing = false;
     this.expectedDshStop = null;
     this.dshTimeoutFlag = false;
+    this.codexProbe = null;
+  }
+
+  // One-shot Codex availability probe used to seed the agent catalog handed to the bridge. The
+  // bridge re-probes on its own (for the page and later hub connections), so a Codex binary that
+  // appears later is picked up without restarting agent-host. Never fatal.
+  async probeCodexOnce() {
+    if (!Array.isArray(this.config.agentIds) || !this.config.agentIds.includes('codex')) return;
+    let result;
+    try {
+      result = await probeCodex(this.config.codexBin);
+    } catch (_) {
+      result = { available: false, version: null, error: 'probe_failed' };
+    }
+    this.codexProbe = result;
+    log(
+      `codex ${result.available ? `available (${result.version})` : 'unavailable'} bin=${this.config.codexBin} cwd=${this.config.codexCwd}`,
+    );
   }
 
   stateDocument() {
@@ -373,6 +393,14 @@ export class AgentHost {
   }
 
   bridgeArgs() {
+    const ids = Array.isArray(this.config.agentIds) ? this.config.agentIds : ['dsh'];
+    // Agent catalog decided here; the bridge recomputes live states (DSH from the state file,
+    // Codex from its own probe) while keeping these ids/order.
+    const agents = buildAgents({
+      ids,
+      dshState: dshStateFromHostState(this.state, { spawnDsh: this.config.mode === 'managed' }),
+      codexAvailable: this.codexProbe?.available === true,
+    });
     const args = [
       '--hub',
       this.config.hubUrl,
@@ -386,7 +414,15 @@ export class AgentHost {
       this.config.paths.capabilitiesFile,
       '--direct-listen',
       this.config.directListen,
+      '--agents-json',
+      JSON.stringify(agents),
     ];
+    if (ids.includes('codex')) {
+      args.push('--codex-bin', this.config.codexBin);
+      args.push('--codex-cwd', this.config.codexCwd);
+    } else {
+      args.push('--no-codex');
+    }
     if (this.config.hubToken) args.push('--hub-token-stdin');
     args.push('--dsh-url-stdin');
     return args;
@@ -534,6 +570,8 @@ export class AgentHost {
   }
 
   async run() {
+    if (this.shuttingDown) return;
+    await this.probeCodexOnce();
     if (this.shuttingDown) return;
     if (this.config.mode === 'managed') {
       await this.startManaged();

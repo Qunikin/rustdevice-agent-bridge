@@ -10,7 +10,7 @@ import {
 import { handleHttp, rejectUpgrade, sendText } from './http.mjs';
 import { handleUpgrade } from './ws.mjs';
 
-export async function startDirectServer(args, auth) {
+export async function startDirectServer(args, auth, codex = null) {
   const spec = parseListen(args.directListen);
   if (!spec) return null;
   const token = resolveDirectToken(args);
@@ -19,6 +19,7 @@ export async function startDirectServer(args, auth) {
     deviceId: args.deviceId,
     token,
     auth,
+    codex,
     sockets: new Set(),
   };
   const server = http.createServer((req, res) => {

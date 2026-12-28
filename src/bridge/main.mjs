@@ -1,5 +1,5 @@
-// Bridge process lifecycle: parse CLI/secrets, optionally spawn DSH, authenticate, start the direct
-// listener and the hub relay, then shut down on SIGINT/SIGTERM.
+// Bridge process lifecycle: parse CLI/secrets, probe Codex, optionally spawn DSH, authenticate,
+// start the direct listener and the hub relay, then shut down on SIGINT/SIGTERM.
 import process from 'node:process';
 import { parseArgs } from './args.mjs';
 import { DshAuth } from './auth.mjs';
@@ -8,13 +8,15 @@ import { connectHub } from './hub.mjs';
 import { readSecretStdin } from './secrets.mjs';
 import { DshSpawner } from './spawner.mjs';
 import { startDirectServer } from '../direct.mjs';
+import { CodexService } from '../agents/codex-service.mjs';
+import { resolveBridgeAgentIds } from '../agents/catalog.mjs';
 
 export async function main() {
   let args;
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`rustdevice-agent-bridge: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(2);
   }
 
@@ -34,10 +36,35 @@ export async function main() {
       }
     } catch (error) {
       console.error(
-        `rustdevice-dsh-bridge: ${error instanceof Error ? error.message : String(error)}`,
+        `rustdevice-agent-bridge: ${error instanceof Error ? error.message : String(error)}`,
       );
       process.exit(2);
     }
+  }
+
+  // Probe Codex before the hub connection so the first `register` already carries its real state.
+  let codex;
+  try {
+    const ids = resolveBridgeAgentIds(args);
+    codex = new CodexService({
+      enabled: ids.includes('codex'),
+      bin: args.codexBin,
+      cwd: args.codexCwd,
+      timeoutMs: args.codexTimeoutSec * 1000,
+      ids,
+    });
+    if (codex.enabled) {
+      await codex.probe();
+      console.log(
+        `[bridge] codex ${codex.available ? `available (${codex.version})` : 'unavailable'} bin=${codex.bin} cwd=${codex.cwd}`,
+      );
+      codex.startAutoRefresh();
+    } else {
+      console.log('[bridge] codex disabled');
+    }
+  } catch (error) {
+    console.error(`rustdevice-agent-bridge: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(2);
   }
 
   const spawner = args.spawnDsh ? new DshSpawner(args) : null;
@@ -52,7 +79,7 @@ export async function main() {
 
   let direct = null;
   try {
-    direct = await startDirectServer({ ...args, version: VERSION }, auth);
+    direct = await startDirectServer({ ...args, version: VERSION }, auth, codex);
     if (direct) {
       console.log(`[bridge] direct listener ready: ${direct.urls.join(', ')}`);
     } else {
@@ -65,7 +92,7 @@ export async function main() {
     );
   }
 
-  const hub = connectHub(args, auth, direct);
+  const hub = connectHub(args, auth, direct, codex);
   hub.start();
 
   let shuttingDown = false;
@@ -76,10 +103,13 @@ export async function main() {
       direct?.close();
     } catch (_) {}
     hub.stop();
+    try {
+      codex?.dispose();
+    } catch (_) {}
     if (spawner) await spawner.stop();
     process.exit(0);
   };
   process.on('SIGINT', () => { void shutdown(); });
   process.on('SIGTERM', () => { void shutdown(); });
-  console.log(`[bridge] RustDevice DSH bridge ${VERSION} device=${args.deviceId} hub=${args.hub}`);
+  console.log(`[bridge] RustDevice agent bridge ${VERSION} device=${args.deviceId} hub=${args.hub}`);
 }

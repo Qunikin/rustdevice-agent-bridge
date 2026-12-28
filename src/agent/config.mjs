@@ -11,6 +11,8 @@ import {
 } from './constants.mjs';
 import { writeFile0600 } from './fs.mjs';
 import { addSecret, logError, safeHostname } from './log.mjs';
+import { parseAgentsSpec } from '../agents/catalog.mjs';
+import { DEFAULT_CODEX_CWD } from '../agents/codex-runner.mjs';
 
 export function pathsFor(args) {
   const xdgConfig = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
@@ -91,6 +93,44 @@ function validateRetryMs(value) {
   return ms;
 }
 
+// `--agents auto|dsh,codex|dsh` (default auto) / `--no-codex`; auto and dsh,codex both advertise
+// dsh+codex (Codex reports available/unavailable from probing), dsh is DSH only.
+function resolveAgentIds(args, raw) {
+  const spec = args.noCodex
+    ? 'dsh'
+    : String(args.agents ?? raw.agents ?? 'auto').trim() || 'auto';
+  const agentIds = parseAgentsSpec(spec, { noCodex: args.noCodex === true });
+  return { agentIds, agentsSpec: spec };
+}
+
+// Codex binary + working directory. The default cwd is /home/qunikin (0.5.3 contract); an explicit
+// --codex-cwd/codexBin value is validated, while an absent default falls back to the user home.
+function resolveCodexOptions(args, raw) {
+  if (raw.codexBin !== undefined && raw.codexBin !== null && typeof raw.codexBin !== 'string') {
+    throw new Error('codexBin must be a string');
+  }
+  const bin = String(args.codexBin ?? raw.codexBin ?? 'codex').trim() || 'codex';
+  if (/[\u0000-\u001f\u007f]/.test(bin)) throw new Error('codexBin must not contain control characters');
+  const rawCwd = args.codexCwd ?? raw.codexCwd ?? null;
+  let cwd;
+  if (rawCwd !== null && rawCwd !== undefined && String(rawCwd).trim() !== '') {
+    cwd = String(rawCwd).trim();
+    let isDir = false;
+    try {
+      isDir = statSync(cwd).isDirectory();
+    } catch (_) {}
+    if (!isDir) throw new Error('codexCwd must be an existing directory');
+  } else {
+    cwd = DEFAULT_CODEX_CWD;
+    try {
+      if (!statSync(cwd).isDirectory()) cwd = homedir();
+    } catch (_) {
+      cwd = homedir();
+    }
+  }
+  return { codexBin: bin, codexCwd: cwd };
+}
+
 async function readStdinLine() {
   if (process.stdin.isTTY) throw new Error('--hub-token-stdin requires piped stdin');
   const chunks = [];
@@ -156,6 +196,8 @@ export async function loadConfig(args) {
     args.externalPort ?? validatePort(raw.externalPort ?? DEFAULT_EXTERNAL_PORT, 'externalPort', { allowNull: false });
   const port = validatePort(raw.port, 'port');
   const dshRetryMs = validateRetryMs(args.dshRetryMs ?? raw.dshRetryMs ?? DSH_MISSING_RETRY_MS);
+  const { agentIds, agentsSpec } = resolveAgentIds(args, raw);
+  const { codexBin, codexCwd } = resolveCodexOptions(args, raw);
   addSecret(hubToken);
   return {
     paths,
@@ -171,6 +213,10 @@ export async function loadConfig(args) {
     directListen,
     externalPort,
     dshRetryMs,
+    agentsSpec,
+    agentIds,
+    codexBin,
+    codexCwd,
   };
 }
 
@@ -191,6 +237,9 @@ export function writeInitConfig(args) {
     directListen: 'auto',
     externalPort: DEFAULT_EXTERNAL_PORT,
     dshRetryMs: DSH_MISSING_RETRY_MS,
+    agents: 'auto',
+    codexBin: 'codex',
+    codexCwd: null,
   };
   writeFile0600(paths.config, `${JSON.stringify(template, null, 2)}\n`);
   console.log(`config template written (0600): ${paths.config}`);

@@ -1,10 +1,12 @@
 {
-  "name": "rustdevice-dsh-bridge",
+  "name": "rustdevice-agent-bridge",
   "version": "0.4.0",
   "private": true,
-  "description": "RustDevice DSH bridge: exposes a local DeepSeek Harness web UI through the RustDevice 21122 hub",
+  "description": "RustDevice agent bridge: relays a local DeepSeek Harness web UI and a minimal Codex task page through the RustDevice 21122 hub",
   "type": "module",
   "bin": {
+    "rustdevice-agent-bridge": "./src/bridge.mjs",
+    "rustdevice-agent": "./src/agent-host.mjs",
     "rustdevice-dsh-bridge": "./src/bridge.mjs",
     "rustdevice-dsh-agent": "./src/agent-host.mjs"
   },

@@ -47,6 +47,12 @@ export function mapAgentStatus(raw) {
   };
 }
 
+// Reads and maps the agent-host state file (null when absent/invalid), used to derive the
+// advertised DSH agent state (managed|external|offline).
+export function readAgentStatus(path) {
+  return mapAgentStatus(readJsonFile(path));
+}
+
 export function buildAgentStatusPayload(args) {
   const payload = { type: 'agent_status' };
   let has = false;

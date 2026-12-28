@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// RustDevice DSH bridge (entry point; modules live in bridge/ and direct/).
+// RustDevice agent bridge (entry point; modules live in bridge/, direct/ and agents/).
 //
 // Connects outbound to the RustDevice 21122 hub as a `dsh` agent and relays the local DeepSeek
-// Harness web UI over that connection. It is deliberately dependency-free so a DSH host only needs
-// the Node runtime that DSH itself already requires.
+// Harness web UI over that connection. Under the same `/dsh/<device-id>/` relay namespace it also
+// serves a small Codex task page at `/dsh/<device-id>/codex/` (`codex exec`, single job, streamed
+// output); every other path stays on the legacy DSH proxy. It is deliberately dependency-free so an
+// agent host only needs the Node runtime that DSH itself already requires.
 //
 // Auth model:
 // - DSH web requires a per-process launch token (printed by `dsh web` as `?token=...`). The launch
@@ -30,6 +32,8 @@ import { main } from './bridge/main.mjs';
 export { DshAuth } from './bridge/auth.mjs';
 export { DshSpawner, redactDiagnostic } from './bridge/spawner.mjs';
 export { normalizeUpstreamPath } from './lib/upstream-path.mjs';
+export { CodexService } from './agents/codex-service.mjs';
+export { CodexRunner } from './agents/codex-runner.mjs';
 
 function isMainModule() {
   if (!process.argv[1]) return false;
@@ -42,7 +46,7 @@ function isMainModule() {
 
 if (isMainModule()) {
   main().catch((error) => {
-    console.error(`rustdevice-dsh-bridge: ${error instanceof Error ? error.stack || error.message : String(error)}`);
+    console.error(`rustdevice-agent-bridge: ${error instanceof Error ? error.stack || error.message : String(error)}`);
     process.exit(1);
   });
 }

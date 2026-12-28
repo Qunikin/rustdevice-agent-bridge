@@ -2,13 +2,23 @@
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import process from 'node:process';
+import { AGENT_IDS, validateAgents } from '../agents/catalog.mjs';
 import { VERSION } from './constants.mjs';
 
 function usage() {
-  console.log(`rustdevice-dsh-bridge ${VERSION}
+  console.log(`rustdevice-agent-bridge ${VERSION}
 
-Expose a local DeepSeek Harness web UI through a RustDevice 21122 hub, optionally with an additional
-direct listener for controllers on the same LAN/Tailscale network.
+Expose a local DeepSeek Harness web UI (and an optional Codex task page) through a RustDevice 21122
+hub, optionally with an additional direct listener for controllers on the same LAN/Tailscale
+network.
+
+Routing under /dsh/<device-id>/ (hub or direct listener):
+  /dsh/<id>/...          relayed to the local DeepSeek Harness web UI (legacy behaviour)
+  /dsh/<id>/codex        redirects to /dsh/<id>/codex/
+  /dsh/<id>/codex/       bridge-served Codex page (inline HTML/JS, no external assets)
+  /dsh/<id>/codex/api/{run,stop,status,stream}
+                         Codex task API: run (JSON {prompt} or form), stop, incremental status,
+                         and SSE streaming on the direct listener (poll status through the hub)
 
 USAGE:
   node src/bridge.mjs --hub <url> --token <hub-token> --device-id <id> [options]
@@ -40,6 +50,14 @@ OPTIONS:
                        are always included)
   --direct-token <token>
                        Direct listener token, 16..256 characters (default: random per run)
+  --agents-json <json>
+                       Agent catalog from agent-host: JSON array of {id,name,kind,state,path}.
+                       Its ids decide which agents this bridge advertises/runs; states are
+                       recomputed live (DSH from --agent-status-file, Codex from probing).
+  --no-codex           Disable the Codex agent and its /codex/ routes (same as --agents dsh)
+  --codex-bin <cmd>    Codex executable to run (default: codex)
+  --codex-cwd <dir>    Working directory for \`codex exec\` (default: /home/qunikin)
+  --codex-timeout <s>  Codex task timeout in seconds, 1..600 (default: 180)
   -h, --help           Show this help
 
 The local DSH must be reachable by the bridge. With --spawn-dsh the bridge owns the DSH process and
@@ -77,6 +95,11 @@ export function parseArgs(argv) {
     dshUrlStdin: false,
     agentStatusFile: null,
     capabilitiesFile: defaultCapabilitiesPath(),
+    agentsCatalog: null,
+    noCodex: false,
+    codexBin: 'codex',
+    codexCwd: null,
+    codexTimeoutSec: 180,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const option = argv[i];
@@ -157,6 +180,45 @@ export function parseArgs(argv) {
           throw new Error('--direct-token requires a non-empty value');
         }
         args.directToken = value;
+        break;
+      }
+      case '--agents-json': {
+        const value = argv[++i];
+        if (value === undefined || value === '') throw new Error('--agents-json requires a JSON value');
+        let parsed;
+        try {
+          parsed = JSON.parse(value);
+        } catch (_) {
+          throw new Error('--agents-json must be valid JSON');
+        }
+        const valid = validateAgents(parsed);
+        if (!valid || valid.some((agent) => !AGENT_IDS.includes(agent.id))) {
+          throw new Error('--agents-json must be an array of valid known agents');
+        }
+        args.agentsCatalog = valid;
+        break;
+      }
+      case '--no-codex':
+        args.noCodex = true;
+        break;
+      case '--codex-bin': {
+        const value = argv[++i];
+        if (value === undefined || value.trim() === '') throw new Error('--codex-bin requires a value');
+        args.codexBin = value.trim();
+        break;
+      }
+      case '--codex-cwd': {
+        const value = argv[++i];
+        if (value === undefined || value.trim() === '') throw new Error('--codex-cwd requires a directory');
+        args.codexCwd = value.trim();
+        break;
+      }
+      case '--codex-timeout': {
+        const value = Number(argv[++i]);
+        if (!Number.isInteger(value) || value < 1 || value > 600) {
+          throw new Error('--codex-timeout must be an integer in 1..600 seconds');
+        }
+        args.codexTimeoutSec = value;
         break;
       }
       default:

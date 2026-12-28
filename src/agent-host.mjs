@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// RustDevice DSH agent host (entry point; supervisor in agent/supervisor.mjs).
+// RustDevice agent host (entry point; supervisor in agent/supervisor.mjs).
 //
-// A dependency-free Node supervisor that makes a host "DSH-ready" for RustDevice:
+// A dependency-free Node supervisor that makes a host "agent-ready" for RustDevice:
 // - reads hub credentials from a 0600 config (or the existing RustDevice local options),
 // - spawns a managed `dsh web --no-open --host 127.0.0.1 --port 0` on the same ~/.dsh profile
 //   and a `bridge.mjs` child, keeping the DSH launch URL and hub token in memory only and
 //   handing them to the bridge over stdin (never argv / logs / state / API),
+// - decides the advertised agents (`--agents auto|dsh,codex|dsh`, `--no-codex`) and probes the
+//   optional Codex CLI (`--codex-bin`, `--codex-cwd`) before handing the catalog to the bridge,
 // - watches both children, restarts them with 1s/2s/4s backoff, and turns 3 consecutive DSH
 //   failures into the terminal `error` state,
 // - read-only probes an already-running external DSH (default 127.0.0.1:3080) and reports it,

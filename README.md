@@ -1,12 +1,20 @@
-# RustDevice DSH Bridge
+# RustDevice Agent Bridge
 
-`rustdevice-dsh-bridge` is a dependency-free Node project that lets a controller open the
-**DeepSeek Harness web UI** of another device through the RustDevice 21122 hub. It is the DSH leg of
-the delegated-control architecture requested for RustDevice. Current version: **0.4.0** (ships with RustDevice 0.5.0-beta).
+`rustdevice-agent-bridge` (renamed from `rustdevice-dsh-bridge` in 0.5.3) is a dependency-free Node
+project that lets a controller open the **DeepSeek Harness web UI** and a minimal **Codex** task page
+of another device through the RustDevice 21122 hub. It is the agent leg of the delegated-control
+architecture requested for RustDevice. Current version: **0.4.0** (ships with RustDevice 0.5.0-beta);
+the multi-agent/Codex work targets 0.5.3 and keeps the 0.4.x CLI and relay wire format compatible.
 
 - `rustdevice-server` builds the `rustdevice-agent-server` binary, which listens on port **21122** and acts as the device hub;
-- this bridge runs next to the target device's local DSH, registers as `role=dsh`, and carries the
-  web UI over the hub connection;
+- this bridge runs next to the target device's local DSH, registers as `role=dsh` (role name unchanged
+  for wire compatibility), and carries the web UI over the hub connection;
+- from 0.5.3 it also serves a bridge-owned **Codex** agent under the same relay prefix:
+  `/dsh/<device-id>/codex/` is a small offline HTML page plus `api/run`, `api/stop`, `api/status` and
+  a direct-listener `api/stream` SSE endpoint. Every other path under `/dsh/<device-id>/` remains the
+  legacy DSH UI, so old 0.5.2 clients are unaffected;
+- it advertises the agents it hosts in the hub `register` message (`agents: [...]`), and the hub
+  exposes that list on `GET /api/dsh` / `GET /api/agents` for the multi-agent picker;
 - optionally, it also serves a token-protected **direct listener** on the LAN/Tailscale
   (`--direct-listen`, default `0.0.0.0:21123`) and advertises it to the hub, which publishes the
   candidate URLs and token through `GET /api/dsh`;
@@ -14,10 +22,10 @@ the delegated-control architecture requested for RustDevice. Current version: **
   `dsh web` and this bridge, so controllers no longer need a manually copied `--dsh-url`/token
   (managed same-profile DSH, token passed only over stdin, status reported to `/api/dsh`);
 - the RustDevice client (or any authenticated browser) opens
-  `http://<hub>:21122/dsh/<device-id>/` to see the remote DSH UI, or talks to the direct listener
-  when the controller can reach the DSH host directly.
+  `http://<hub>:21122/dsh/<device-id>/` to see the remote DSH UI, `.../codex/` for Codex, or talks
+  to the direct listener when the controller can reach the host directly.
 
-`rustdevice-dsh-bridge/` is its own git repository with a `.gitignore` for Node/runtime output; release files, if any, are collected in the workspace-level `dist/`.
+`rustdevice-agent-bridge/` is its own git repository with a `.gitignore` for Node/runtime output; release files, if any, are collected in the workspace-level `dist/`.
 
 It is intentionally a new project/folder rather than a DSH plugin: DSH's host plugin API does not
 export the per-process launch-token/auth object, while a bridge that owns the DSH process (or is given
@@ -37,10 +45,12 @@ its launch URL) can obtain the browser cookie itself without modifying the DSH p
    redirects to the clean `/dsh/<id>/` URL. Browser cookies and the DSH launch token are never
    forwarded to each other.
 5. If the direct listener is enabled, the bridge sends
-   `{"type":"register","direct":{"hosts":["..."],"port":21123,"token":"..."}}` immediately after every
-   hub WebSocket open (including reconnects); when the direct listener is disabled or could not bind,
-   it sends `"direct":null` instead so the hub clears any stale advertisement. The hub stores this only
-   on the device's `role=dsh` entry and returns it from `GET /api/dsh` as
+   `{"type":"register","direct":{"hosts":["..."],"port":21123,"token":"..."},"agents":[...]}` immediately
+   after every hub WebSocket open (including reconnects); when the direct listener is disabled or
+   could not bind, it sends `"direct":null` instead so the hub clears any stale advertisement. The
+   `agents` array is described in [Multi-agent routing and `agents`](#multi-agent-routing-and-agents);
+   it is recomputed on every connection from the live DSH host state and the Codex probe. The hub
+   stores `direct` only on the device's `role=dsh` entry and returns it from `GET /api/dsh` as
    `direct: {urls: ["http://host:port", ...], token}` (Bearer-protected; IPv6 hosts are bracketed in
    URLs). `/api/devices` and `/health` never include the direct data or token.
 6. Requests to the direct listener mirror the hub relay (`/dsh/<id>/...` and
@@ -53,6 +63,87 @@ its launch URL) can obtain the browser cookie itself without modifying the DSH p
 The DSH UI is served under a trailing-slash path (`/dsh/<id>/`). DSH's index uses `<base href="./">`
 and relative API/WebSocket URLs, which the hub relays by stripping the `/dsh/<id>` prefix. The hub
 does not rewrite HTML or JavaScript.
+
+## Multi-agent routing and `agents`
+
+The relay prefix is still `/dsh/<device-id>/` and the hub role is still `role=dsh`, so old 0.5.2
+clients and old bridges keep working. Routing inside the bridge (hub relay and direct listener alike):
+
+| Path under `/dsh/<device-id>/` | Handled by |
+| --- | --- |
+| `/` (and every path not listed below) | local DeepSeek Harness UI (legacy proxy, unchanged) |
+| `/codex` | 302 to `/codex/` (query preserved except the direct/hub token) |
+| `/codex/` | bridge-owned Codex page (inline HTML/CSS/JS, Chinese UI, no external assets) |
+| `/codex/api/run` | `POST` JSON `{prompt}` or form `prompt=...`: start one `codex exec` job (202) |
+| `/codex/api/stop` | `POST`: request stop of the running job (`SIGTERM`, then `SIGKILL` after 3s) |
+| `/codex/api/status` | `GET` (`?offset=N`): job state, exit code, error, incremental chunks after byte `N` |
+| `/codex/api/stream` | `GET` (`?offset=N`): SSE chunks + `done` (direct listener only; 501 via hub) |
+| `/codex/api/status` polling through the hub | works (hub relay is one request/response, 30s timeout) |
+
+The Codex namespace never reaches DSH. Other paths (including `/api/*`, `/assets/*`, `/api/remote.mux`)
+are proxied exactly as before, on the hub relay and on the direct listener.
+
+**`register.agents`**: on every hub connection the bridge sends `agents` next to the unchanged
+`direct` field:
+
+```json
+[
+  {"id":"dsh","name":"DeepSeek Harness","kind":"dsh","state":"managed","path":""},
+  {"id":"codex","name":"Codex","kind":"codex","state":"available","path":"codex/"}
+]
+```
+
+- `dsh.state`: `managed` (managed DSH, or `starting`), `external` (`external_detected` / external
+  attach), `offline` (`dsh_missing`/`error`). Derived from `--agent-status-file`, or from
+  `--spawn-dsh`/manual mode when no state file exists.
+- `codex.state`: `available` when `codex --version` succeeds, else `unavailable`. Codex stays in the
+  list when the binary is missing (page still renders and says unavailable; `/api/run` → 503) and is
+  **only** removed by `--agents dsh` / `--no-codex`.
+- Contract limits: at most 8 agents, unique ids, `id`/`kind`/`state` match `[a-z0-9_-]{1,16}`, name
+  1..32 chars without control chars or `/`/`\`, path `""` or `[a-z0-9_-]{1,24}/`. The bridge validates
+  its own list before sending; invalid lists are omitted as a whole.
+- `--agents-json` is the agent-host → bridge handoff (catalog ids/order + initial states). The bridge
+  recomputes DSH state live from the state file and Codex state from its own probe; catalog ids decide
+  which agents are advertised. Standalone `bridge.mjs` without `--agents-json` advertises DSH + Codex
+  (unless `--no-codex`).
+- Hub side (`/api/dsh` and `GET /api/agents`) is implemented in `rustdevice-server`; see
+  [`rustdevice-server/docs/agent-server.md`](../rustdevice-server/docs/agent-server.md).
+
+### Codex backend (minimal, real `codex exec`)
+
+- Command: `codex exec --skip-git-repo-check -C <codex-cwd> --color never -`; the prompt is written to
+  stdin (never argv), the child inherits the sanitized environment, and the default Codex safety
+  policy is used — **no** `--dangerously-bypass-approvals-and-sandbox`.
+- `--codex-cwd` defaults to `/home/qunikin` (falls back to `$HOME` only when that default path is
+  absent; an explicit non-directory value is a startup error). `--codex-bin` defaults to `codex`.
+- Single job at a time: a second `POST /api/run` while one is running returns `409 {"error":"busy"}`
+  (the page shows a notice); no queue. Retain the last job after it ends until the next run.
+- Timeout `--codex-timeout` seconds (default 180, 1..600): timeout sends `SIGTERM`, then `SIGKILL`
+  after 3s, and marks the job `timeout`. `POST /api/stop` marks it `stopped`.
+- Output: stdout and stderr are captured as ordered chunks (stdout = normal output, stderr = progress
+  and errors), capped at 1 MiB with `truncated: true`; the page renders both verbatim and always
+  shows the exit code/error. A non-zero exit (e.g. real Codex not logged in: `Error: Not logged in.
+  Run 'codex login' or set CODEX_API_KEY.`, exit 1) is shown as `失败` with its stderr and exit code —
+  errors are not hidden.
+- Streaming: on the direct listener the page consumes `GET api/stream?offset=N` (SSE: `chunk`,
+  `done`, heartbeat); through the hub it polls `GET api/status?offset=N` every ~400ms because the hub
+  relay is a single request/response with a 30s timeout (it cannot stream). `POST /api/run` returns
+  immediately in both cases, so a long Codex run never hits the 30s hub relay timeout.
+- Availability: bridge probes `codex --version` before connecting to the hub (so the first `register`
+  has the right state) and re-probes every 10s; missing/unexecutable Codex ⇒ page 200 with an
+  unavailable banner, `/api/run` 503 `codex_unavailable`; `--no-codex`/`--agents dsh` ⇒ `/codex/...`
+  answers 404 `codex_disabled` and Codex is absent from `agents`.
+- **Real Codex needs a login** (`codex login`, `CODEX_API_KEY`, or an existing authenticated
+  `CODEX_HOME`). On a host where Codex is installed but not logged in, the agent stays listed as
+  `available` (the binary exists); runs fail visibly with Codex's stderr and exit code.
+
+```bash
+# Codex through the hub (cookie from the /dsh/<id>/ relay, or Bearer)
+curl -s -X POST 'http://127.0.0.1:21122/dsh/<device-id>/codex/api/run' \
+  -H 'content-type: application/json' -d '{"prompt":"只回复数字：1+1 等于几？"}'
+curl -s 'http://127.0.0.1:21122/dsh/<device-id>/codex/api/status?offset=0'
+# Codex on the direct listener: http://<host>:21123/dsh/<device-id>/codex/
+```
 
 ## Source layout
 
@@ -71,9 +162,16 @@ are grouped by responsibility (no third-party dependencies, pure Node ESM):
 - `src/direct.mjs` — direct-listener facade (`directHosts`, `startDirectServer`); `src/direct/`:
   `constants.mjs`, `auth.mjs` (token/cookie/query/listen), `http.mjs` (HTTP proxy), `ws.mjs`
   (WebSocket relay), `server.mjs` (bind/close/health state).
+- `src/agents/` — multi-agent support: `catalog.mjs` (agent definitions, `--agents` parsing, DSH
+  state mapping, strict `agents` validation and `register` payload), `route.mjs`
+  (`/dsh/<id>/codex...` path matching), `codex-probe.mjs` (`codex --version`), `codex-runner.mjs`
+  (single-job `codex exec` runner, streamed chunks, stop/timeout), `codex-service.mjs`
+  (availability + cwd + runner), `codex-http.mjs` (direct-listener page/API/SSE and buffered hub
+  relay adapter), `codex-page.mjs` (inline HTML/CSS/JS page).
 - `src/lib/` — shared helpers: `env.mjs` (child env hygiene), `timeout.mjs` (`withTimeout`),
   `upstream-path.mjs` (`normalizeUpstreamPath`/unsafe-path predicate).
-- `scripts/relay-smoke.mjs` — relay smoke; `test/` — dependency-free `node --test` module checks.
+- `scripts/relay-smoke.mjs` — relay smoke; `test/` — dependency-free `node --test` module checks
+  (`bridge-modules.test.mjs` plus `agents.test.mjs` for catalog/routing/runner/page/API).
 
 ## Run
 
@@ -149,18 +247,27 @@ node src/agent-host.mjs --once --external-port 3080
   ENOENT/EACCES) now clears/backs off or enters a terminal state; P2-2: SIGINT/SIGTERM handlers are
   registered before managed children start; P2-3: `dsh_missing` is no longer terminal—`dshRetryMs`
   (default 10000 ms; `--dsh-retry-ms 100..60000`) re-checks `executableAvailable` and resumes managed
-  startup once the binary appears; P2-6: `package.json` declares bins `rustdevice-dsh-bridge`
-  (`src/bridge.mjs`) and `rustdevice-dsh-agent` (`src/agent-host.mjs`), with `npm run agent`; P2-7:
+  startup once the binary appears; P2-6: `package.json` declares bins `rustdevice-agent-bridge`
+  (`src/bridge.mjs`) and `rustdevice-agent` (`src/agent-host.mjs`), with `npm run agent`; P2-7:
   legacy `--spawn-dsh` stderr/child diagnostics are redacted like the managed path; `MAX_ERROR_CHARS
   = 512` caps diagnostic strings; P3: `normalizeUpstreamPath`/direct/hub reject leading-`/` paths
   containing `//`, `@`, or `\` with 404 (current DSH does not use Vite-style `/@` assets); hub-side
   `host_capabilities` strict schema-1 + `lastError`/`version` sanitization/whitelist (see
   `rustdevice-server/docs/agent-server.md`).
+- **Multi-agent (0.5.3)**: `--agents auto|dsh,codex|dsh` (default `auto`: DSH + Codex; Codex is
+  listed even when missing, with state `unavailable`; `dsh`/`--no-codex` removes it),
+  `--codex-bin <cmd>` (default `codex`), `--codex-cwd <dir>` (default `/home/qunikin`); config keys
+  `agents`, `codexBin`, `codexCwd` (the `--init-config` template includes them). agent-host probes
+  Codex once (`codex --version`) and logs availability, then passes the catalog and
+  `--agents-json` / `--codex-bin` / `--codex-cwd` (or `--no-codex`) to the bridge; the bridge
+  re-probes Codex live and recomputes DSH state from the state file. DSH state mapping stays
+  managed/external/offline. The old bin names `rustdevice-dsh-bridge` / `rustdevice-dsh-agent`
+  remain as aliases of the renamed `rustdevice-agent-bridge` / `rustdevice-agent` bins.
 - **Not provided**: no systemd unit/installer yet (run it under your own supervisor/user service);
   no process takeover of an existing 3080 (use `external` detection or restart with managed mode
   after confirming); no automatic DSH installation. `package.json` now declares
-  `rustdevice-dsh-bridge` and `rustdevice-dsh-agent` bins (`node src/agent-host.mjs` / `npm run
-  agent`); packaging is still manual (no installer/service unit).
+  `rustdevice-agent-bridge` and `rustdevice-agent` bins (`node src/agent-host.mjs` / `npm run
+  agent`) plus the legacy aliases; packaging is still manual (no installer/service unit).
 - **Platform note**: `host_capabilities` probing is real on Linux (Sunshine presence/systemd-user
   state, GNOME ScreenCast portal capabilities); Windows is an interface placeholder and macOS/Android
   report `unsupported` in 0.5.0. `virtual_display.available` is always false in 0.5.0 (no VDD
@@ -249,10 +356,24 @@ Security model for the direct listener:
 
 ```bash
 node scripts/relay-smoke.mjs http://127.0.0.1:21122 <hub-token> <device-id>  # DSH page/asset/WS
-# module checks for the split bridge/agent-host/direct modules (no dependencies):
+# module checks for the split bridge/agent-host/direct/agents modules (no dependencies; uses a
+# fake codex script, no login or network needed):
 node --test test/
 # agent registration + delegated-control smoke test lives with the hub:
 (cd ../rustdevice-server && node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <hub-token>)
+```
+
+Codex checks (with a fake `codex` on PATH or `--codex-bin`; real Codex requires `codex login` /
+`CODEX_API_KEY`):
+
+```bash
+# page (with the relay cookie or Bearer), API run + incremental status, SSE on the direct listener
+curl -s -b 'rustdevice_dsh=<relay-cookie>' http://127.0.0.1:21122/dsh/<device-id>/codex/
+curl -s -X POST http://127.0.0.1:21123/dsh/<device-id>/codex/api/run \
+  -H 'content-type: application/json' -H 'authorization: Bearer <direct-token>' \
+  -d '{"prompt":"只回复数字：1+1 等于几？"}'
+curl -s 'http://127.0.0.1:21123/dsh/<device-id>/codex/api/status?offset=0'
+curl -sN 'http://127.0.0.1:21123/dsh/<device-id>/codex/api/stream?offset=0'
 ```
 
 Direct listener checks (use the direct token from `GET /api/dsh`, never a real token in docs):
@@ -305,6 +426,21 @@ favicon/apple-touch icons) through without a relay cookie.
   transport selector (`自动`/`直连`/`中继`; status `自动（直连）` etc.); the 0.4.2+ top bar has no
   duplicate right-side close and no bottom swipe bar. Android is configured for cleartext HTTP hubs;
   iOS ATS exceptions and real-device verification remain outstanding.
+- Codex (0.5.3) is intentionally minimal: one job at a time (409 while busy, no queue), no
+  app-server protocol, no file/image attachments, one fixed `--codex-cwd`, 180s default timeout, 1 MiB
+  captured output, no history beyond the last job. The hub relay cannot stream, so the page polls
+  `api/status` there and SSE is direct-listener-only; `POST /api/run` returns immediately so the 30s
+  hub relay timeout is never hit. Real Codex runs require a logged-in Codex CLI (`codex login` /
+  `CODEX_API_KEY`); an unauthenticated host shows the Codex stderr/exit code as a failed run and the
+  bridge does not hide it. `--codex-cwd` defaults to `/home/qunikin` (configurable); Codex runs with
+  its default sandbox/approval policy (no danger bypass). A Codex binary that appears/disappears is
+  picked up by the 10s probe for the page/API; the `agents` list is refreshed on the next hub
+  connection.
+- 0.5.3 rename: the project directory, package name, README, logs and `package.json` name are now
+  `rustdevice-agent-bridge` (old `rustdevice-dsh-bridge` directory removed). Entry points
+  (`src/bridge.mjs`, `src/agent-host.mjs`), CLI flags, `role=dsh`, `/dsh/<id>/...` routing and the
+  legacy bin aliases are unchanged; only the project name and the new `/codex/...` + `agents`
+  additions differ.
 - 0.5.0 (bridge 0.4.0) fixes the 0.4.3 agent-host P2-1/P2-2/P2-3/P2-6/P2-7 items: spawn errors no
   longer leave the state at `starting`, signal handlers are installed before children start,
   `dsh_missing` auto-retries (`dshRetryMs`/`--dsh-retry-ms`), package bins exist, and legacy

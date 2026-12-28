@@ -1,22 +1,36 @@
-// Outbound hub connection (`/ws/agent?role=dsh`): registration, agent_status forwarding, HTTP and
-// WebSocket relay, session cleanup and reconnect/backoff.
+// Outbound hub connection (`/ws/agent?role=dsh`): registration (direct listener + agents list),
+// agent_status forwarding, HTTP (DSH relay or Codex via /codex/...) and WebSocket relay, session
+// cleanup and reconnect/backoff.
 import { AGENT_POLL_MS, WS_OPEN_TIMEOUT_MS } from './constants.mjs';
-import { buildAgentStatusPayload } from './agent-status.mjs';
+import { buildAgentStatusPayload, readAgentStatus } from './agent-status.mjs';
 import { withTimeout } from '../lib/timeout.mjs';
+import {
+  buildAgents,
+  buildRegisterPayload,
+  dshStateFromHostState,
+  resolveBridgeAgentIds,
+} from '../agents/catalog.mjs';
+import { matchCodexPath } from '../agents/route.mjs';
+import { handleCodexRelay } from '../agents/codex-http.mjs';
 
-function registerPayload(direct) {
-  if (!direct) return JSON.stringify({ type: 'register', direct: null });
-  return JSON.stringify({
-    type: 'register',
-    direct: {
-      hosts: direct.hosts,
-      port: direct.port,
-      token: direct.token,
-    },
+// Builds the registration message for each hub connection: unchanged `direct` field plus the
+// `agents` list. DSH state comes from --agent-status-file (managed/external/offline); Codex state
+// comes from the live availability probe. When no Codex service exists (standalone bridge without
+// codex), only DSH is advertised. Invalid agents are omitted as a whole by buildRegisterPayload.
+export function registerPayload(args, direct, codex = null) {
+  const ids = resolveBridgeAgentIds(args).filter((id) => id === 'dsh' || (id === 'codex' && codex));
+  const status = args.agentStatusFile ? readAgentStatus(args.agentStatusFile) : null;
+  const dshState = dshStateFromHostState(status?.state, { spawnDsh: args.spawnDsh === true });
+  const agents = buildAgents({ ids, dshState, codexAvailable: codex?.available === true });
+  return buildRegisterPayload({
+    direct: direct
+      ? { hosts: direct.hosts, port: direct.port, token: direct.token }
+      : null,
+    agents,
   });
 }
 
-export function connectHub(args, auth, direct) {
+export function connectHub(args, auth, direct, codex = null) {
   const hubUrl = new URL('/ws/agent', args.hub);
   hubUrl.protocol = hubUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   hubUrl.searchParams.set('device_id', args.deviceId);
@@ -29,7 +43,6 @@ export function connectHub(args, auth, direct) {
   let retryTimer = null;
   let currentSocket = null;
   const wsSessions = new Map();
-  const registration = registerPayload(direct);
   let lastAgentStatus = null;
   let agentTimer = null;
 
@@ -64,7 +77,20 @@ export function connectHub(args, auth, direct) {
   async function handleHttp(message, socket) {
     try {
       const body = message.body ? Buffer.from(message.body, 'base64') : undefined;
-      const result = await auth.request(message.method, message.path, message.headers ?? [], body);
+      let result;
+      const codexRoute = matchCodexPath(message.path);
+      if (codexRoute) {
+        // Codex is served by this bridge under /dsh/<id>/codex/...; everything else stays DSH.
+        result = await handleCodexRelay(codex, {
+          method: message.method,
+          route: codexRoute,
+          basePath: `/dsh/${encodeURIComponent(args.deviceId)}`,
+          body,
+          headers: Array.isArray(message.headers) ? message.headers : [],
+        });
+      } else {
+        result = await auth.request(message.method, message.path, message.headers ?? [], body);
+      }
       if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({
           type: 'http_response',
@@ -177,7 +203,9 @@ export function connectHub(args, auth, direct) {
       retryDelay = 500;
       console.log(`[bridge] connected to hub as ${args.deviceId} (${args.name})`);
       try {
-        socket.send(registration);
+        // Built per connection so agents reflect the current state (DSH state file, Codex probe).
+        const registration = registerPayload(args, direct, codex);
+        socket.send(JSON.stringify(registration));
         if (direct) {
           console.log(
             `[bridge] registered direct listener hosts=${direct.hosts.join(',')} port=${direct.port}`,
@@ -185,9 +213,14 @@ export function connectHub(args, auth, direct) {
         } else {
           console.log('[bridge] registered direct listener disabled');
         }
+        if (Array.isArray(registration.agents) && registration.agents.length) {
+          console.log(
+            `[bridge] registered agents ${registration.agents.map((agent) => `${agent.id}=${agent.state}`).join(' ')}`,
+          );
+        }
       } catch (error) {
         console.error(
-          `[bridge] failed to send direct registration: ${error instanceof Error ? error.message : String(error)}`,
+          `[bridge] failed to send registration: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
       sendAgentStatus(true);

@@ -2,6 +2,8 @@
 // upstream response mapping. Browser cookies/direct tokens never reach DSH.
 import { withTimeout } from '../lib/timeout.mjs';
 import { isUnsafeUpstreamPath } from '../lib/upstream-path.mjs';
+import { matchCodexPath } from '../agents/route.mjs';
+import { handleCodexDirect } from '../agents/codex-http.mjs';
 import { MAX_BODY, REQUEST_TIMEOUT_MS } from './constants.mjs';
 import {
   bearerToken,
@@ -142,25 +144,52 @@ export async function handleHttp(state, req, res) {
     sendText(res, 404, 'Not found');
     return;
   }
-  if (isNavigation && (auth.query || (!rest && url.pathname !== `${canonicalPrefix}/`))) {
+  // Multi-agent routing: `/dsh/<id>/codex[/...]` is bridge-served (page + API); every other path
+  // stays on the legacy DSH proxy. The Codex namespace never reaches DSH.
+  const codexRoute = matchCodexPath(`${rest}${search}`);
+  const setCookie = auth.query ? directCookie(state.token, canonicalPrefix) : null;
+  if (
+    isNavigation &&
+    (auth.query || (!rest && url.pathname !== `${canonicalPrefix}/`) || (codexRoute && codexRoute.bare))
+  ) {
     // Exchange the direct token for an HttpOnly cookie scoped to this device's path and redirect
-    // to the clean URL, mirroring the hub's token-to-cookie handoff.
+    // to the clean URL, mirroring the hub's token-to-cookie handoff. `/codex` is canonicalised to
+    // `/codex/` so the page's relative API URLs resolve correctly.
+    const target = codexRoute && codexRoute.bare
+      ? `${canonicalPrefix}/codex/${search}`
+      : `${canonicalPrefix}${rest || '/'}${search}`;
     const headers = {
-      location: `${canonicalPrefix}${rest || '/'}${search}`,
+      location: target,
       'cache-control': 'no-store',
       'referrer-policy': 'no-referrer',
       'content-length': 0,
     };
-    if (auth.query) {
-      headers['set-cookie'] = directCookie(state.token, canonicalPrefix);
-    }
+    if (setCookie) headers['set-cookie'] = setCookie;
     res.writeHead(302, headers);
     res.end();
     return;
   }
+  if (codexRoute) {
+    try {
+      await handleCodexDirect(state.codex, {
+        req,
+        res,
+        method,
+        route: codexRoute,
+        basePath: canonicalPrefix,
+        search,
+        setCookie,
+      });
+    } catch (_) {
+      if (!res.headersSent) sendText(res, 500, 'Codex handler error');
+      try {
+        res.end();
+      } catch (__) {}
+    }
+    return;
+  }
   // Non-GET requests (or a head request to the root path) authenticated by query keep their method
   // and receive the cookie on the proxied response instead of a redirect.
-  const setCookie = auth.query ? directCookie(state.token, canonicalPrefix) : null;
 
   let body;
   try {

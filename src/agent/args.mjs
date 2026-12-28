@@ -4,9 +4,9 @@ import process from 'node:process';
 import { AGENT_VERSION } from './constants.mjs';
 
 function usage() {
-  console.log(`rustdevice-dsh-agent-host ${AGENT_VERSION}
+  console.log(`rustdevice-agent-host ${AGENT_VERSION}
 
-Host-side supervisor for RustDevice DSH auto-attach (managed DSH + bridge).
+Host-side supervisor for RustDevice agent auto-attach (managed DSH + bridge, optional Codex).
 
 USAGE:
   node src/agent-host.mjs [--config <path>] [options]
@@ -27,6 +27,11 @@ OPTIONS:
   --dsh-command <cmd>    DSH executable for managed mode (default: dsh)
   --dsh-home <dir>       DSH_HOME for the managed DSH only (default: inherit/same ~/.dsh)
   --dsh-retry-ms <ms>    Re-check interval while dsh_missing (default 10000; 100..60000)
+  --agents <spec>        Agents advertised to the hub: auto (default; DSH + Codex, Codex shown
+                         unavailable when missing), dsh (DSH only) or dsh,codex
+  --no-codex             Disable the Codex agent (same as --agents dsh)
+  --codex-cwd <dir>      Working directory for \`codex exec\` (default: /home/qunikin)
+  --codex-bin <cmd>      Codex executable (default: codex)
   --hub-url <url>        Override config hubUrl (no credentials/query in URL)
   --device-id <id>       Override config deviceId
   --name <name>          Override config name
@@ -85,6 +90,10 @@ export function parseArgs(argv) {
     hubUrl: null,
     deviceId: null,
     name: null,
+    agents: null,
+    noCodex: false,
+    codexCwd: null,
+    codexBin: null,
     hubTokenStdin: false,
     initConfig: false,
     status: false,
@@ -143,6 +152,18 @@ export function parseArgs(argv) {
         args.dshRetryMs = value;
         break;
       }
+      case '--agents':
+        args.agents = takeValue();
+        break;
+      case '--no-codex':
+        args.noCodex = true;
+        break;
+      case '--codex-cwd':
+        args.codexCwd = takeValue();
+        break;
+      case '--codex-bin':
+        args.codexBin = takeValue();
+        break;
       case '--hub-url':
         args.hubUrl = takeValue();
         break;
