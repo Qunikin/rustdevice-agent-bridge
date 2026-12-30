@@ -41,6 +41,9 @@ OPTIONS:
   --capabilities-file <path>
                        Host capabilities JSON forwarded to the hub (default
                        $XDG_STATE_HOME/rustdevice/host-capabilities.json)
+  --host-script <path>
+                       Extended-display helper used for the remote screen-off action (default
+                       /usr/share/rustdevice/scripts/rustdevice-extended-display.py)
   --direct-listen <spec>
                        Direct listener: "auto" (default; 0.0.0.0:21123, ephemeral fallback when
                        busy), "off", or host:port
@@ -95,6 +98,7 @@ export function parseArgs(argv) {
     dshUrlStdin: false,
     agentStatusFile: null,
     capabilitiesFile: defaultCapabilitiesPath(),
+    hostScript: process.env.RUSTDEVICE_HOST_SCRIPT || '',
     agentsCatalog: null,
     noCodex: false,
     codexBin: 'codex',
@@ -156,6 +160,14 @@ export function parseArgs(argv) {
           throw new Error('--capabilities-file requires a path');
         }
         args.capabilitiesFile = value;
+        break;
+      }
+      case '--host-script': {
+        const value = argv[++i];
+        if (value === undefined || value === '') {
+          throw new Error('--host-script requires a path');
+        }
+        args.hostScript = value;
         break;
       }
       case '--direct-listen': {

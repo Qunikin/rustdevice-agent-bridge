@@ -27,6 +27,10 @@ export function pathsFor(args) {
       args.capabilitiesFile ||
       process.env.RUSTDEVICE_HOST_CAPABILITIES_FILE ||
       join(stateDir, 'host-capabilities.json'),
+    hostScript:
+      args.hostScript ||
+      process.env.RUSTDEVICE_HOST_SCRIPT ||
+      '/usr/share/rustdevice/scripts/rustdevice-extended-display.py',
   };
 }
 
@@ -217,6 +221,7 @@ export async function loadConfig(args) {
     agentIds,
     codexBin,
     codexCwd,
+    hostScript: paths.hostScript,
   };
 }
 

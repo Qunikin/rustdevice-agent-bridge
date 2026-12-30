@@ -412,6 +412,8 @@ export class AgentHost {
       this.config.paths.stateFile,
       '--capabilities-file',
       this.config.paths.capabilitiesFile,
+      '--host-script',
+      this.config.hostScript,
       '--direct-listen',
       this.config.directListen,
       '--agents-json',

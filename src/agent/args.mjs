@@ -18,6 +18,8 @@ OPTIONS:
   --config <path>        Agent config (default $XDG_CONFIG_HOME/rustdevice/dsh-agent.json)
   --state-file <path>    State file (default $XDG_STATE_HOME/rustdevice/dsh-agent-state.json)
   --capabilities-file <path>
+  --host-script <path>   Extended-display helper used for remote screen-off (default
+                         /usr/share/rustdevice/scripts/rustdevice-extended-display.py)
                          Host capabilities JSON (default $XDG_STATE_HOME/rustdevice/
                          host-capabilities.json or RUSTDEVICE_HOST_CAPABILITIES_FILE)
   --mode <managed|external>
@@ -82,6 +84,7 @@ export function parseArgs(argv) {
     config: null,
     stateFile: null,
     capabilitiesFile: null,
+    hostScript: null,
     mode: null,
     externalPort: null,
     dshCommand: null,
@@ -121,6 +124,9 @@ export function parseArgs(argv) {
         break;
       case '--capabilities-file':
         args.capabilitiesFile = takeValue();
+        break;
+      case '--host-script':
+        args.hostScript = takeValue();
         break;
       case '--mode': {
         const value = takeValue();

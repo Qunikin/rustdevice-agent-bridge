@@ -12,6 +12,7 @@ import {
 } from '../agents/catalog.mjs';
 import { matchCodexPath } from '../agents/route.mjs';
 import { handleCodexRelay } from '../agents/codex-http.mjs';
+import { runHostAction } from './host-actions.mjs';
 
 // Builds the registration message for each hub connection: unchanged `direct` field plus the
 // `agents` list. DSH state comes from --agent-status-file (managed/external/offline); Codex state
@@ -108,6 +109,19 @@ export function connectHub(args, auth, direct, codex = null) {
           error: error instanceof Error ? error.message : String(error),
         }));
       }
+    }
+  }
+
+  // Remote host actions forwarded by the hub (`POST /api/host-action`): screen off/on and
+  // mute/unmute. Best-effort: failures are logged, the hub relay keeps running.
+  async function handleHostAction(message) {
+    const result = await runHostAction(message.action, { script: args.hostScript || undefined });
+    if (result.ok) {
+      console.log(`[bridge] host action ${result.action} ok`);
+    } else {
+      console.error(
+        `[bridge] host action ${result.action || '?'} failed: ${result.error}${result.detail ? ` (${result.detail})` : ''}`,
+      );
     }
   }
 
@@ -237,6 +251,9 @@ export function connectHub(args, auth, direct, codex = null) {
       switch (message.type) {
         case 'hello_ack':
           console.log(`[bridge] hub acknowledged role=${message.role} connection=${message.connectionId}`);
+          break;
+        case 'host_action':
+          void handleHostAction(message);
           break;
         case 'http_request':
           void handleHttp(message, socket);
