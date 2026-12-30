@@ -2,12 +2,15 @@
 // `POST /api/host-action` as a `host_action` message on this (dsh) connection. Screen off/on
 // turns the physical monitors off while keeping the virtual screen (and the remote stream)
 // alive via the extended-display helper's `privacy` command; mute/unmute mutes the host's
-// default audio sink with PipeWire's wpctl. The helper path is configured with --host-script
-// (default /usr/share/rustdevice/scripts/rustdevice-extended-display.py on installed hosts).
+// default audio sink with PipeWire's wpctl. `sunshine-pair` asks the helper to submit a
+// pending Sunshine pairing on the host, so the controller reuses the RustDevice session
+// instead of holding or typing Sunshine credentials. The helper path is configured with
+// --host-script (default /usr/share/rustdevice/scripts/rustdevice-extended-display.py on
+// installed hosts).
 import { execFile } from 'node:child_process';
 import process from 'node:process';
 
-export const HOST_ACTIONS = ['screen-off', 'screen-on', 'mute', 'unmute'];
+export const HOST_ACTIONS = ['screen-off', 'screen-on', 'mute', 'unmute', 'sunshine-pair'];
 
 export const DEFAULT_HOST_SCRIPT = '/usr/share/rustdevice/scripts/rustdevice-extended-display.py';
 
@@ -43,7 +46,10 @@ export function runHostAction(action, options = {}) {
         return;
       }
       command = python;
-      args = [script, 'privacy', action === 'screen-off' ? 'on' : 'off'];
+      args =
+        action === 'sunshine-pair'
+          ? [script, 'sunshine-pair']
+          : [script, 'privacy', action === 'screen-off' ? 'on' : 'off'];
     }
     try {
       execFile(command, args, { timeout: timeoutMs, env: process.env }, (error, stdout, stderr) => {

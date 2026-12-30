@@ -31,6 +31,32 @@ test('host actions: screen-off/on call the helper privacy command', async () => 
   }
 });
 
+test('host actions: sunshine-pair calls the helper auto-pair command', async () => {
+  const result = await runHostAction('sunshine-pair', {
+    script: '/usr/share/rustdevice/scripts/rustdevice-extended-display.py',
+    python: 'python3',
+  });
+  // The script does not exist in the test environment; the point is the exact command shape.
+  assert.equal(result.action, 'sunshine-pair');
+  assert.notEqual(result.error, 'unknown_action');
+});
+
+test('host actions: sunshine-pair runs the helper with the sunshine-pair subcommand', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rustdevice-host-action-'));
+  try {
+    const probe = join(dir, 'probe.cjs');
+    writeFileSync(probe, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n');
+    const result = await runHostAction('sunshine-pair', {
+      script: probe,
+      python: process.execPath,
+    });
+    assert.equal(result.ok, true, result.detail);
+    assert.deepEqual(JSON.parse(result.detail), ['sunshine-pair']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('host actions: a missing helper reports host_script_missing', async () => {
   const result = await runHostAction('screen-off', { script: '' });
   assert.equal(result.ok, false);
