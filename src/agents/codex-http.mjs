@@ -1,47 +1,98 @@
-// Codex HTTP adapter for both transports:
-// - handleCodexDirect: the direct listener (Node req/res) can stream SSE and set the direct cookie.
-// - handleCodexRelay: the hub relay (single request/response message, 30s hub timeout) returns a
-//   buffered response for the page and JSON APIs; `/api/stream` answers 501 with a poll hint.
-// The page uses SSE on the direct listener and incremental `/api/status?offset=N` polling through
-// the hub, because the relay protocol cannot stream one request.
-import { renderCodexPage } from './codex-page.mjs';
-import { MAX_PROMPT_CHARS } from './codex-runner.mjs';
+// Session HTTP API for headless CLI agents (Codex today), served by the bridge under
+// `/dsh/<device>/<agent>/api/...` on both transports:
+// - handleCodexDirect: the direct listener (Node req/res), sets the direct cookie on responses.
+// - handleCodexRelay: the hub relay (buffered single request/response, 30s hub timeout). Every
+//   call is short; while a turn runs the client polls `GET api/sessions/<id>?since=<rev>` for
+//   incremental output, so no streaming request is needed over the relay.
+//
+// Routes (agent = profile id, e.g. `codex`):
+//   GET    /api/status                     agent availability/version
+//   GET    /api/sessions                   session summaries + agent info
+//   POST   /api/sessions                   create session {title?}
+//   GET    /api/sessions/<id>[?since=rev]  full session snapshot, or {unchanged:true}
+//   POST   /api/sessions/<id>/messages     send {text} (202; 409 busy; 503 unavailable)
+//   POST   /api/sessions/<id>/stop         interrupt the running turn
+//   POST   /api/sessions/<id>/rename       {title}
+//   DELETE /api/sessions/<id>              delete the session
+// The old Codex HTML page and one-shot run/stream endpoints are removed: the app renders the
+// generic agent panel itself.
+import { SESSION_ID_RE } from './session-service.mjs';
 
-export const MAX_RUN_BODY = 256 * 1024;
+export const MAX_BODY_BYTES = 256 * 1024;
+export const DEFAULT_AGENT = 'codex';
 const JSON_TYPE = 'application/json; charset=utf-8';
 const TEXT_TYPE = 'text/plain; charset=utf-8';
+const SESSION_PATH_RE = /^\/api\/sessions\/([^/]+)(?:\/(messages|stop|rename))?$/;
 
-function offsetParam(search) {
-  let raw = null;
-  try {
-    raw = new URLSearchParams(search || '').get('offset');
-  } catch (_) {}
-  if (raw === null || raw === '') return undefined;
-  const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+function jsonResult(status, obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  return {
+    status,
+    headers: [['content-type', JSON_TYPE], ['cache-control', 'no-store'], ['content-length', String(body.length)]],
+    body,
+  };
 }
 
-export function parseRunBody(buffer, contentType) {
-  const text = Buffer.isBuffer(buffer) ? buffer.toString('utf8') : String(buffer ?? '');
-  const type = String(contentType || '').toLowerCase();
-  let prompt;
-  if (type.includes('application/x-www-form-urlencoded')) {
-    prompt = new URLSearchParams(text).get('prompt');
-  } else if (type.includes('application/json') || text.trim().startsWith('{')) {
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch (_) {
-      return { error: 'invalid_json' };
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { error: 'invalid_body' };
-    prompt = parsed.prompt;
-  } else {
-    prompt = text;
+function base64Response(status, headers, body) {
+  return {
+    status,
+    headers,
+    body: (Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''))).toString('base64'),
+  };
+}
+
+function statusForError(error) {
+  switch (error) {
+    case 'not_found':
+    case 'agent_disabled':
+    case 'agent_unknown':
+      return 404;
+    case 'empty_message':
+    case 'message_too_long':
+    case 'invalid_title':
+    case 'invalid_body':
+    case 'invalid_json':
+      return 400;
+    case 'busy':
+    case 'too_many_sessions':
+      return 409;
+    case 'agent_unavailable':
+      return 503;
+    default:
+      return 500;
   }
-  if (typeof prompt !== 'string' || !prompt.trim()) return { error: 'prompt_required' };
-  if ([...prompt].length > MAX_PROMPT_CHARS) return { error: 'prompt_too_long' };
-  return { prompt };
+}
+
+function failResult(result) {
+  const body = { ok: false, error: result.error || 'failed' };
+  if (result.session) body.session = result.session;
+  if (result.agent) body.agent = result.agent;
+  return jsonResult(statusForError(result.error), body);
+}
+
+function queryParam(search, name) {
+  try {
+    const value = new URLSearchParams(search || '').get(name);
+    return value === null || value === '' ? undefined : value;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+export function parseJsonBody(buffer, contentType) {
+  const text = Buffer.isBuffer(buffer) ? buffer.toString('utf8') : String(buffer ?? '');
+  if (!text.trim()) return { value: {} };
+  if (!String(contentType || '').toLowerCase().includes('application/json') && !text.trim().startsWith('{')) {
+    return { error: 'invalid_body' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (_) {
+    return { error: 'invalid_json' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { error: 'invalid_body' };
+  return { value: parsed };
 }
 
 function readBodyLimited(req, limit) {
@@ -72,31 +123,100 @@ function readBodyLimited(req, limit) {
   });
 }
 
-function enabledService(service) {
-  return Boolean(service && service.enabled);
+function serviceHasAgent(service, agentId) {
+  return Boolean(service && typeof service.hasAgent === 'function' && service.hasAgent(agentId));
 }
 
-function base64Response(status, headers, body) {
-  return { status, headers, body: (Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''))).toString('base64') };
+function parseMessageText(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.text === 'string') return value.text;
+  if (typeof value.prompt === 'string') return value.prompt;
+  return null;
 }
 
-function jsonResult(status, obj, extraHeaders = []) {
-  const body = Buffer.from(JSON.stringify(obj));
-  return {
-    status,
-    headers: [['content-type', JSON_TYPE], ['cache-control', 'no-store'], ...extraHeaders, ['content-length', String(body.length)]],
-    body,
-  };
+// Transport-neutral request handler: returns `{status, headers, body: Buffer}`.
+export async function handleAgentRequest(service, ctx = {}) {
+  const method = String(ctx.method || 'GET').toUpperCase();
+  const agentId = typeof ctx.agentId === 'string' && ctx.agentId ? ctx.agentId : DEFAULT_AGENT;
+  const sub = typeof ctx.sub === 'string' && ctx.sub ? ctx.sub : '/';
+  const search = typeof ctx.search === 'string' ? ctx.search : '';
+  const body = ctx.body;
+
+  if (!serviceHasAgent(service, agentId)) {
+    return jsonResult(404, { ok: false, error: 'agent_disabled' });
+  }
+  if (sub === '/' || sub === '') {
+    // The Codex web page was removed; the controller renders the generic agent panel instead.
+    return method === 'GET' || method === 'HEAD'
+      ? jsonResult(404, { ok: false, error: 'not_found' })
+      : jsonResult(405, { ok: false, error: 'method_not_allowed' });
+  }
+  if (sub === '/api/status') {
+    if (method !== 'GET' && method !== 'HEAD') return jsonResult(405, { ok: false, error: 'method_not_allowed' });
+    const agent = service.agentInfo(agentId);
+    if (!agent) return jsonResult(404, { ok: false, error: 'agent_disabled' });
+    return jsonResult(200, { ok: true, agent });
+  }
+  if (sub === '/api/sessions') {
+    if (method === 'GET' || method === 'HEAD') {
+      const result = service.listSessions(agentId);
+      return result.ok ? jsonResult(200, result) : failResult(result);
+    }
+    if (method === 'POST') {
+      const parsed = parseJsonBody(body, ctx.contentType);
+      if (parsed.error) return jsonResult(400, { ok: false, error: parsed.error });
+      const result = service.createSession(agentId, { title: parsed.value.title });
+      return result.ok ? jsonResult(201, result) : failResult(result);
+    }
+    return jsonResult(405, { ok: false, error: 'method_not_allowed' });
+  }
+  const match = SESSION_PATH_RE.exec(sub);
+  if (!match) return jsonResult(404, { ok: false, error: 'not_found' });
+  let sessionId = '';
+  try {
+    sessionId = decodeURIComponent(match[1]);
+  } catch (_) {
+    return jsonResult(404, { ok: false, error: 'not_found' });
+  }
+  if (!SESSION_ID_RE.test(sessionId)) return jsonResult(404, { ok: false, error: 'not_found' });
+  const action = match[2] || '';
+  if (!action) {
+    if (method === 'GET' || method === 'HEAD') {
+      const since = queryParam(search, 'since');
+      const result = service.getSession(agentId, sessionId, { since });
+      return result.ok ? jsonResult(200, result) : failResult(result);
+    }
+    if (method === 'DELETE') {
+      const result = service.deleteSession(agentId, sessionId);
+      return result.ok ? jsonResult(200, result) : failResult(result);
+    }
+    return jsonResult(405, { ok: false, error: 'method_not_allowed' });
+  }
+  if (action === 'messages') {
+    if (method !== 'POST') return jsonResult(405, { ok: false, error: 'method_not_allowed' });
+    const parsed = parseJsonBody(body, ctx.contentType);
+    if (parsed.error) return jsonResult(400, { ok: false, error: parsed.error });
+    const text = parseMessageText(parsed.value);
+    if (text === null) return jsonResult(400, { ok: false, error: 'empty_message' });
+    const result = service.sendMessage(agentId, sessionId, text);
+    return result.ok ? jsonResult(202, result) : failResult(result);
+  }
+  if (action === 'stop') {
+    if (method !== 'POST') return jsonResult(405, { ok: false, error: 'method_not_allowed' });
+    const result = await service.stopSession(agentId, sessionId);
+    return result.ok ? jsonResult(200, result) : failResult(result);
+  }
+  if (action === 'rename') {
+    if (method !== 'POST') return jsonResult(405, { ok: false, error: 'method_not_allowed' });
+    const parsed = parseJsonBody(body, ctx.contentType);
+    if (parsed.error) return jsonResult(400, { ok: false, error: parsed.error });
+    const result = service.renameSession(agentId, sessionId, parsed.value.title);
+    return result.ok ? jsonResult(200, result) : failResult(result);
+  }
+  return jsonResult(404, { ok: false, error: 'not_found' });
 }
 
-function pageResult(service, transport) {
-  const html = Buffer.from(renderCodexPage({ transport, version: service?.version ?? '' }));
-  return {
-    status: 200,
-    headers: [['content-type', 'text/html; charset=utf-8'], ['cache-control', 'no-store'], ['content-length', String(html.length)]],
-    body: html,
-  };
-}
+// ---- direct listener adapter ----
 
 function redirectResult(location, extraHeaders = []) {
   return {
@@ -106,125 +226,11 @@ function redirectResult(location, extraHeaders = []) {
   };
 }
 
-function notFoundResult(service) {
-  if (!enabledService(service)) {
-    return jsonResult(404, { ok: false, error: 'codex_disabled' });
-  }
-  return jsonResult(404, { ok: false, error: 'not_found' });
-}
-
-// ---- SSE (direct listener only) ----
-
-function streamSse(service, req, res, { search, extra = [] } = {}) {
-  const runner = service.runner;
-  const startOffset = offsetParam(search) ?? 0;
-  const headers = {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-store',
-    connection: 'keep-alive',
-    'x-accel-buffering': 'no',
-  };
-  for (const [name, value] of extra) headers[name.toLowerCase()] = value;
-  res.writeHead(200, headers);
-  let closed = false;
-  let lastEnd = startOffset;
-  let unsub = null;
-  let heartbeat = null;
-  let live = false;
-  const queued = [];
-
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    if (heartbeat) clearInterval(heartbeat);
-    heartbeat = null;
-    if (unsub) {
-      try {
-        unsub();
-      } catch (_) {}
-    }
-    try {
-      res.end();
-    } catch (_) {}
-  };
-  const write = (event, data) => {
-    if (closed) return;
-    try {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    } catch (_) {
-      cleanup();
-    }
-  };
-  const sendChunk = (chunk) => {
-    if (closed || !chunk || typeof chunk.end !== 'number' || chunk.end <= lastEnd) return;
-    let text = chunk.text;
-    if (typeof chunk.start === 'number' && chunk.start < lastEnd) {
-      text = Buffer.from(chunk.text, 'utf8').subarray(lastEnd - chunk.start).toString('utf8');
-    }
-    lastEnd = chunk.end;
-    write('chunk', { seq: chunk.seq, stream: chunk.stream, text, offset: chunk.end, at: chunk.at });
-  };
-  const finish = (job) => {
-    if (closed) return;
-    write('done', {
-      jobId: job?.id ?? null,
-      state: job?.state ?? 'idle',
-      exitCode: job?.exitCode ?? null,
-      signal: job?.signal ?? null,
-      offset: lastEnd,
-      error: job?.error ?? null,
-      truncated: job?.truncated === true,
-    });
-    cleanup();
-  };
-  const processEvent = (event) => {
-    if (closed || !event) return;
-    if (event.type === 'chunk') sendChunk(event.chunk);
-    else if (event.type === 'done') finish(event.job);
-  };
-
-  res.on('close', cleanup);
-  req.on('close', () => {
-    if (!res.writableEnded) cleanup();
-  });
-  unsub = runner.subscribe((event) => {
-    if (!live) {
-      queued.push(event);
-      return;
-    }
-    processEvent(event);
-  });
-  const snapshot = runner.snapshot(startOffset);
-  if (!snapshot) {
-    write('done', { jobId: null, state: 'idle', exitCode: null, signal: null, offset: lastEnd, error: null, truncated: false });
-    cleanup();
-    return;
-  }
-  for (const chunk of snapshot.chunks) sendChunk(chunk);
-  if (closed) return;
-  live = true;
-  for (const event of queued.splice(0)) processEvent(event);
-  if (closed) return;
-  if (!snapshot.running) {
-    finish(snapshot);
-    return;
-  }
-  heartbeat = setInterval(() => {
-    if (closed) return;
-    try {
-      res.write(': keep-alive\n\n');
-    } catch (_) {
-      cleanup();
-    }
-  }, 10000);
-  heartbeat.unref?.();
-}
-
-// ---- direct listener adapter ----
-
 export async function handleCodexDirect(service, ctx) {
   const { req, res, method, route, basePath, search, setCookie } = ctx;
   const extra = setCookie ? [['set-cookie', setCookie]] : [];
+  const agentId = (typeof ctx.agentId === 'string' && ctx.agentId) ||
+    (typeof route?.agentId === 'string' && route.agentId) || DEFAULT_AGENT;
   const sendResult = (result) => {
     if (res.headersSent) {
       try {
@@ -233,7 +239,7 @@ export async function handleCodexDirect(service, ctx) {
       return;
     }
     try {
-      res.writeHead(result.status, result.headers);
+      res.writeHead(result.status, [...result.headers, ...extra]);
       res.end(method === 'HEAD' ? undefined : result.body);
     } catch (_) {
       if (!res.headersSent) {
@@ -246,105 +252,64 @@ export async function handleCodexDirect(service, ctx) {
       } catch (__) {}
     }
   };
-  const sendJson = (status, obj) => sendResult(jsonResult(status, obj, extra));
-
-  if (!enabledService(service)) {
-    sendJson(404, { ok: false, error: 'codex_disabled' });
+  if (!serviceHasAgent(service, agentId)) {
+    sendResult(jsonResult(404, { ok: false, error: 'agent_disabled' }));
     return;
   }
-  if (route.bare) {
+  if (route?.bare) {
     if (method !== 'GET' && method !== 'HEAD') {
-      sendJson(405, { ok: false, error: 'method_not_allowed' });
+      sendResult(jsonResult(405, { ok: false, error: 'method_not_allowed' }));
       return;
     }
-    sendResult(redirectResult(`${basePath}/codex/${route.search || search || ''}`, extra));
+    sendResult(redirectResult(`${basePath}/${agentId}/${route.search || search || ''}`, extra));
     return;
   }
-  const sub = route.sub;
-  if (sub === '/' || sub === '') {
-    if (method !== 'GET' && method !== 'HEAD') {
-      sendJson(405, { ok: false, error: 'method_not_allowed' });
-      return;
-    }
-    sendResult(pageResult(service, 'direct'));
-    return;
-  }
+  const sub = route?.sub || '/';
   if (sub === '/favicon.ico') {
-    if (res.headersSent) return;
-    res.writeHead(204, { 'cache-control': 'no-store' });
-    res.end();
+    if (!res.headersSent) {
+      res.writeHead(204, { 'cache-control': 'no-store' });
+      res.end();
+    }
     return;
   }
-  if (sub === '/api/run') {
-    if (method !== 'POST') {
-      sendJson(405, { ok: false, error: 'method_not_allowed' });
-      return;
-    }
-    if (!service.available) {
-      sendJson(503, { ok: false, error: 'codex_unavailable', codex: service.info() });
-      return;
-    }
-    let body;
+  let body = Buffer.alloc(0);
+  if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
     try {
-      body = await readBodyLimited(req, MAX_RUN_BODY);
+      body = await readBodyLimited(req, MAX_BODY_BYTES);
     } catch (error) {
-      sendJson(error?.code === 'E_TOO_LARGE' ? 413 : 400, { ok: false, error: error?.code === 'E_TOO_LARGE' ? 'body_too_large' : 'bad_body' });
+      sendResult(jsonResult(error?.code === 'E_TOO_LARGE' ? 413 : 400, {
+        ok: false,
+        error: error?.code === 'E_TOO_LARGE' ? 'body_too_large' : 'bad_body',
+      }));
       return;
     }
-    const parsed = parseRunBody(body, req.headers['content-type']);
-    if (parsed.error) {
-      sendJson(400, { ok: false, error: parsed.error });
-      return;
-    }
-    const result = service.run(parsed.prompt);
-    if (result.ok) {
-      sendJson(202, { ok: true, jobId: result.jobId, state: result.state, offset: result.offset ?? 0 });
-    } else if (result.busy) {
-      sendJson(409, { ok: false, error: 'busy', jobId: result.jobId, state: 'running' });
-    } else {
-      sendJson(result.error === 'empty_prompt' || result.error === 'prompt_too_long' ? 400 : 500, { ok: false, error: result.error || 'run_failed' });
-    }
-    return;
-  }
-  if (sub === '/api/stop') {
-    if (method !== 'POST') {
-      sendJson(405, { ok: false, error: 'method_not_allowed' });
-      return;
-    }
-    // Drain any small body so keep-alive connections stay healthy.
+  } else if (method === 'DELETE') {
     try {
       await readBodyLimited(req, 16 * 1024);
     } catch (_) {}
-    sendJson(200, service.stop());
-    return;
   }
-  if (sub === '/api/status') {
-    if (method !== 'GET' && method !== 'HEAD') {
-      sendJson(405, { ok: false, error: 'method_not_allowed' });
-      return;
-    }
-    sendJson(200, service.status(offsetParam(route.search)));
-    return;
+  let result;
+  try {
+    result = await handleAgentRequest(service, {
+      method,
+      agentId,
+      sub,
+      search: route?.search || '',
+      body,
+      contentType: req.headers?.['content-type'] || '',
+    });
+  } catch (_) {
+    result = jsonResult(500, { ok: false, error: 'internal_error' });
   }
-  if (sub === '/api/stream') {
-    if (method !== 'GET') {
-      sendJson(405, { ok: false, error: 'method_not_allowed' });
-      return;
-    }
-    streamSse(service, req, res, { search: route.search, extra });
-    return;
-  }
-  sendJson(404, { ok: false, error: 'not_found' });
+  sendResult(result);
 }
 
-// ---- hub relay adapter (buffered; no streaming) ----
+// ---- hub relay adapter (buffered; every call is short) ----
 
 export async function handleCodexRelay(service, ctx) {
   const { method, route, basePath, body, headers = [] } = ctx;
-  const asResult = (status, obj) => {
-    const result = jsonResult(status, obj);
-    return base64Response(result.status, result.headers, result.body);
-  };
+  const agentId = (typeof ctx.agentId === 'string' && ctx.agentId) ||
+    (typeof route?.agentId === 'string' && route.agentId) || DEFAULT_AGENT;
   const headerValue = (name) => {
     const lower = name.toLowerCase();
     for (const [key, value] of headers) {
@@ -352,43 +317,31 @@ export async function handleCodexRelay(service, ctx) {
     }
     return '';
   };
-  if (!enabledService(service)) {
-    return asResult(404, { ok: false, error: 'codex_disabled' });
+  const asResult = (result) => base64Response(result.status, result.headers, result.body);
+  if (route?.bare) {
+    if (method !== 'GET' && method !== 'HEAD') {
+      return asResult(jsonResult(405, { ok: false, error: 'method_not_allowed' }));
+    }
+    const target = `${basePath}/${agentId}/${route.search || ''}`;
+    return base64Response(302, [
+      ['location', target],
+      ['cache-control', 'no-store'],
+      ['referrer-policy', 'no-referrer'],
+      ['content-length', '0'],
+    ], Buffer.alloc(0));
   }
-  if (route.bare) {
-    if (method !== 'GET' && method !== 'HEAD') return asResult(405, { ok: false, error: 'method_not_allowed' });
-    const target = `${basePath}/codex/${route.search || ''}`;
-    return base64Response(302, [['location', target], ['cache-control', 'no-store'], ['referrer-policy', 'no-referrer'], ['content-length', '0']], Buffer.alloc(0));
+  let result;
+  try {
+    result = await handleAgentRequest(service, {
+      method,
+      agentId,
+      sub: route?.sub || '/',
+      search: route?.search || '',
+      body: Buffer.isBuffer(body) ? body : Buffer.from(body ?? ''),
+      contentType: headerValue('content-type'),
+    });
+  } catch (_) {
+    result = jsonResult(500, { ok: false, error: 'internal_error' });
   }
-  const sub = route.sub;
-  if (sub === '/' || sub === '') {
-    if (method !== 'GET' && method !== 'HEAD') return asResult(405, { ok: false, error: 'method_not_allowed' });
-    const page = pageResult(service, 'hub');
-    return base64Response(page.status, page.headers, page.body);
-  }
-  if (sub === '/favicon.ico') {
-    return base64Response(204, [['cache-control', 'no-store']], Buffer.alloc(0));
-  }
-  if (sub === '/api/run') {
-    if (method !== 'POST') return asResult(405, { ok: false, error: 'method_not_allowed' });
-    if (!service.available) return asResult(503, { ok: false, error: 'codex_unavailable', codex: service.info() });
-    const parsed = parseRunBody(body ?? Buffer.alloc(0), headerValue('content-type'));
-    if (parsed.error) return asResult(400, { ok: false, error: parsed.error });
-    const result = service.run(parsed.prompt);
-    if (result.ok) return asResult(202, { ok: true, jobId: result.jobId, state: result.state, offset: result.offset ?? 0 });
-    if (result.busy) return asResult(409, { ok: false, error: 'busy', jobId: result.jobId, state: 'running' });
-    return asResult(result.error === 'empty_prompt' || result.error === 'prompt_too_long' ? 400 : 500, { ok: false, error: result.error || 'run_failed' });
-  }
-  if (sub === '/api/stop') {
-    if (method !== 'POST') return asResult(405, { ok: false, error: 'method_not_allowed' });
-    return asResult(200, service.stop());
-  }
-  if (sub === '/api/status') {
-    if (method !== 'GET' && method !== 'HEAD') return asResult(405, { ok: false, error: 'method_not_allowed' });
-    return asResult(200, service.status(offsetParam(route.search)));
-  }
-  if (sub === '/api/stream') {
-    return asResult(501, { ok: false, error: 'streaming_unsupported_via_hub', hint: 'use GET api/status?offset=N polling' });
-  }
-  return asResult(404, { ok: false, error: 'not_found' });
+  return asResult(result);
 }

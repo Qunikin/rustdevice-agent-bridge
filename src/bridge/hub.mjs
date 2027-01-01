@@ -1,6 +1,6 @@
 // Outbound hub connection (`/ws/agent?role=dsh`): registration (direct listener + agents list),
-// agent_status forwarding, HTTP (DSH relay or Codex via /codex/...) and WebSocket relay, session
-// cleanup and reconnect/backoff.
+// agent_status forwarding, HTTP (DSH relay or headless CLI agent sessions via /<agent>/...) and
+// WebSocket relay, session cleanup and reconnect/backoff.
 import { AGENT_POLL_MS, WS_OPEN_TIMEOUT_MS } from './constants.mjs';
 import { buildAgentStatusPayload, readAgentStatus } from './agent-status.mjs';
 import { withTimeout } from '../lib/timeout.mjs';
@@ -10,7 +10,7 @@ import {
   dshStateFromHostState,
   resolveBridgeAgentIds,
 } from '../agents/catalog.mjs';
-import { matchCodexPath } from '../agents/route.mjs';
+import { matchCliAgentPath } from '../agents/route.mjs';
 import { handleCodexRelay } from '../agents/codex-http.mjs';
 import { runHostAction } from './host-actions.mjs';
 
@@ -22,7 +22,10 @@ export function registerPayload(args, direct, codex = null) {
   const ids = resolveBridgeAgentIds(args).filter((id) => id === 'dsh' || (id === 'codex' && codex));
   const status = args.agentStatusFile ? readAgentStatus(args.agentStatusFile) : null;
   const dshState = dshStateFromHostState(status?.state, { spawnDsh: args.spawnDsh === true });
-  const agents = buildAgents({ ids, dshState, codexAvailable: codex?.available === true });
+  const codexAvailable = typeof codex?.agentAvailable === 'function'
+    ? codex.agentAvailable('codex')
+    : codex?.available === true;
+  const agents = buildAgents({ ids, dshState, codexAvailable });
   return buildRegisterPayload({
     direct: direct
       ? { hosts: direct.hosts, port: direct.port, token: direct.token }
@@ -79,12 +82,13 @@ export function connectHub(args, auth, direct, codex = null) {
     try {
       const body = message.body ? Buffer.from(message.body, 'base64') : undefined;
       let result;
-      const codexRoute = matchCodexPath(message.path);
-      if (codexRoute) {
-        // Codex is served by this bridge under /dsh/<id>/codex/...; everything else stays DSH.
+      const agentRoute = matchCliAgentPath(message.path);
+      if (agentRoute) {
+        // Headless CLI agent sessions are served by this bridge under /dsh/<id>/<agent>/...;
+        // everything else stays the legacy DSH proxy.
         result = await handleCodexRelay(codex, {
           method: message.method,
-          route: codexRoute,
+          route: agentRoute,
           basePath: `/dsh/${encodeURIComponent(args.deviceId)}`,
           body,
           headers: Array.isArray(message.headers) ? message.headers : [],

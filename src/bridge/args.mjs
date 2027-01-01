@@ -8,17 +8,17 @@ import { VERSION } from './constants.mjs';
 function usage() {
   console.log(`rustdevice-agent-bridge ${VERSION}
 
-Expose a local DeepSeek Harness web UI (and an optional Codex task page) through a RustDevice 21122
-hub, optionally with an additional direct listener for controllers on the same LAN/Tailscale
-network.
+Expose a local DeepSeek Harness web UI and headless CLI agent chat sessions (Codex today) through
+a RustDevice 21122 hub, optionally with an additional direct listener for controllers on the same
+LAN/Tailscale network.
 
 Routing under /dsh/<device-id>/ (hub or direct listener):
   /dsh/<id>/...          relayed to the local DeepSeek Harness web UI (legacy behaviour)
   /dsh/<id>/codex        redirects to /dsh/<id>/codex/
-  /dsh/<id>/codex/       bridge-served Codex page (inline HTML/JS, no external assets)
-  /dsh/<id>/codex/api/{run,stop,status,stream}
-                         Codex task API: run (JSON {prompt} or form), stop, incremental status,
-                         and SSE streaming on the direct listener (poll status through the hub)
+  /dsh/<id>/codex/api/{status,sessions}
+                         headless CLI agent session API used by the RustDevice agent panel:
+                         list/create/rename/delete sessions, send a message, stop a turn and
+                         poll \`api/sessions/<id>?since=<rev>\` for streamed output
 
 USAGE:
   node src/bridge.mjs --hub <url> --token <hub-token> --device-id <id> [options]
@@ -58,9 +58,12 @@ OPTIONS:
                        Its ids decide which agents this bridge advertises/runs; states are
                        recomputed live (DSH from --agent-status-file, Codex from probing).
   --no-codex           Disable the Codex agent and its /codex/ routes (same as --agents dsh)
-  --codex-bin <cmd>    Codex executable to run (default: codex)
-  --codex-cwd <dir>    Working directory for \`codex exec\` (default: /home/qunikin)
-  --codex-timeout <s>  Codex task timeout in seconds, 1..600 (default: 180)
+  --codex-bin <cmd>    Codex CLI executable (its app-server hosts the sessions; default: codex)
+  --codex-cwd <dir>    Working directory for agent sessions (default: /home/qunikin)
+  --codex-timeout <s>  Agent turn timeout in seconds, 1..600 (default: 180)
+  --sessions-file <path>
+                       Persisted agent session records (default: agent-sessions.json beside
+                       --agent-status-file, or $XDG_STATE_HOME/rustdevice/agent-sessions.json)
   -h, --help           Show this help
 
 The local DSH must be reachable by the bridge. With --spawn-dsh the bridge owns the DSH process and
@@ -104,6 +107,7 @@ export function parseArgs(argv) {
     codexBin: 'codex',
     codexCwd: null,
     codexTimeoutSec: 180,
+    sessionsFile: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const option = argv[i];
@@ -231,6 +235,12 @@ export function parseArgs(argv) {
           throw new Error('--codex-timeout must be an integer in 1..600 seconds');
         }
         args.codexTimeoutSec = value;
+        break;
+      }
+      case '--sessions-file': {
+        const value = argv[++i];
+        if (value === undefined || value.trim() === '') throw new Error('--sessions-file requires a path');
+        args.sessionsFile = value.trim();
         break;
       }
       default:

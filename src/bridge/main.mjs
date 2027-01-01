@@ -1,5 +1,5 @@
-// Bridge process lifecycle: parse CLI/secrets, probe Codex, optionally spawn DSH, authenticate,
-// start the direct listener and the hub relay, then shut down on SIGINT/SIGTERM.
+// Bridge process lifecycle: parse CLI/secrets, probe the CLI agents, optionally spawn DSH,
+// authenticate, start the direct listener and the hub relay, then shut down on SIGINT/SIGTERM.
 import process from 'node:process';
 import { parseArgs } from './args.mjs';
 import { DshAuth } from './auth.mjs';
@@ -8,7 +8,8 @@ import { connectHub } from './hub.mjs';
 import { readSecretStdin } from './secrets.mjs';
 import { DshSpawner } from './spawner.mjs';
 import { startDirectServer } from '../direct.mjs';
-import { CodexService } from '../agents/codex-service.mjs';
+import { AgentSessionService } from '../agents/session-service.mjs';
+import { buildCliProfiles, defaultSessionsFile } from '../agents/cli-profiles.mjs';
 import { resolveBridgeAgentIds } from '../agents/catalog.mjs';
 
 export async function main() {
@@ -42,16 +43,14 @@ export async function main() {
     }
   }
 
-  // Probe Codex before the hub connection so the first `register` already carries its real state.
+  // Probe the CLI agents before the hub connection so the first `register` already carries their
+  // real state.
   let codex;
   try {
     const ids = resolveBridgeAgentIds(args);
-    codex = new CodexService({
-      enabled: ids.includes('codex'),
-      bin: args.codexBin,
-      cwd: args.codexCwd,
-      timeoutMs: args.codexTimeoutSec * 1000,
-      ids,
+    codex = new AgentSessionService({
+      profiles: buildCliProfiles(args, ids),
+      sessionsFile: defaultSessionsFile(args),
     });
     if (codex.enabled) {
       await codex.probe();
