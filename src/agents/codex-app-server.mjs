@@ -1,9 +1,9 @@
 // Codex CLI session driver over `codex app-server` (JSON-RPC on stdio).
 //
 // One process hosts one session/thread: `thread/start` for a new session, `thread/resume` to
-// continue one after a bridge restart, `turn/start` per user message, `turn/interrupt` to stop,
-// `thread/name/set` to rename and `thread/delete` to delete. Events are mapped to the small
-// driver-neutral vocabulary consumed by the session service:
+// continue one after a bridge restart, `turn/start` per user message, `turn/interrupt` to stop
+// and `thread/name/set` to rename. Events are mapped to the small driver-neutral vocabulary
+// consumed by the session service:
 //   assistant-delta  { itemId, text }
 //   assistant-final  { itemId, text }
 //   turn-error       { message }

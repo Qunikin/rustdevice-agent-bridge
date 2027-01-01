@@ -33,6 +33,15 @@ function jsonResult(status, obj) {
   };
 }
 
+// Bare `/dsh/<id>/<agent>` redirects to the trailing-slash form on both transports.
+function redirectResult(location, extraHeaders = []) {
+  return {
+    status: 302,
+    headers: [['location', location], ['cache-control', 'no-store'], ['referrer-policy', 'no-referrer'], ['content-length', '0'], ...extraHeaders],
+    body: Buffer.alloc(0),
+  };
+}
+
 function base64Response(status, headers, body) {
   return {
     status,
@@ -146,7 +155,6 @@ export async function handleAgentRequest(service, ctx = {}) {
     return jsonResult(404, { ok: false, error: 'agent_disabled' });
   }
   if (sub === '/' || sub === '') {
-    // The Codex web page was removed; the controller renders the generic agent panel instead.
     return method === 'GET' || method === 'HEAD'
       ? jsonResult(404, { ok: false, error: 'not_found' })
       : jsonResult(405, { ok: false, error: 'method_not_allowed' });
@@ -217,14 +225,6 @@ export async function handleAgentRequest(service, ctx = {}) {
 }
 
 // ---- direct listener adapter ----
-
-function redirectResult(location, extraHeaders = []) {
-  return {
-    status: 302,
-    headers: [['location', location], ['cache-control', 'no-store'], ['referrer-policy', 'no-referrer'], ['content-length', '0'], ...extraHeaders],
-    body: Buffer.alloc(0),
-  };
-}
 
 export async function handleCodexDirect(service, ctx) {
   const { req, res, method, route, basePath, search, setCookie } = ctx;
@@ -323,12 +323,7 @@ export async function handleCodexRelay(service, ctx) {
       return asResult(jsonResult(405, { ok: false, error: 'method_not_allowed' }));
     }
     const target = `${basePath}/${agentId}/${route.search || ''}`;
-    return base64Response(302, [
-      ['location', target],
-      ['cache-control', 'no-store'],
-      ['referrer-policy', 'no-referrer'],
-      ['content-length', '0'],
-    ], Buffer.alloc(0));
+    return asResult(redirectResult(target));
   }
   let result;
   try {

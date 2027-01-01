@@ -475,7 +475,7 @@ test('direct listener: token redirect, session API, removed page and DSH fallbac
   );
   const base = `http://127.0.0.1:${direct.port}`;
   try {
-    // Token exchange for the API works like the page did (302 + cookie), then cookie requests.
+    // Token exchange for the API (302 + cookie), then cookie requests.
     const exchanged = await fetch(`${base}/dsh/dev/codex/api/sessions?token=${DIRECT_TOKEN}`, { redirect: 'manual' });
     assert.equal(exchanged.status, 302);
     assert.match(exchanged.headers.get('set-cookie') ?? '', /rustdevice_dsh_direct=/);

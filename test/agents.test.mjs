@@ -1,6 +1,6 @@
 // Multi-agent (DSH + Codex) checks for the renamed agent bridge: catalog/validation, path routing,
-// Codex probe/runner (fake codex binary), direct-listener page/API/SSE, hub relay adapter, register
-// payload and agent-host config/bridge args. Run with: node --test test/
+// Codex probe/runner (fake codex binary), register payload and agent-host config/bridge args.
+// Run with: node --test test/
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -60,8 +60,6 @@ process.exit(2);
 `;
 writeFileSync(FAKE, FAKE_SCRIPT, { mode: 0o755 });
 chmodSync(FAKE, 0o755);
-const DIRECT_TOKEN = 'test-direct-token-1234';
-const COOKIE = `rustdevice_dsh_direct=${DIRECT_TOKEN}`;
 const MISSING_BIN = join(TMP, 'no-such-codex-binary');
 
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -73,16 +71,6 @@ async function waitFor(predicate, timeoutMs = 6000) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error('waitFor timed out');
-}
-
-async function jsonFetch(url, options = {}) {
-  const response = await fetch(url, options);
-  const text = await response.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch (_) {}
-  return { response, status: response.status, data, text };
 }
 
 test('agents/catalog: --agents parsing, DSH state mapping, list building and validation', () => {
@@ -245,7 +233,6 @@ test('agents/codex runner: streams stdout+stderr, supports offsets, busy, stop, 
   disposed.dispose();
   assert.equal(disposed.job.state, 'stopped');
 });
-
 
 test('bridge register payload: agents list with live DSH state, direct field unchanged, catalog/no-codex', () => {
   const direct = { hosts: ['127.0.0.1'], port: 21123, token: 'd'.repeat(24) };

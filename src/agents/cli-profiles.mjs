@@ -1,9 +1,8 @@
 // CLI agent profiles: how the bridge runs a headless CLI agent as chat sessions.
 //
 // Each profile names the advertised agent id/path and the CLI process that hosts its sessions.
-// Codex runs its JSON-RPC `app-server` (one process per session, see codex-app-server.mjs).
-// More CLI agents plug in here (profile + session driver); the session store, service and HTTP
-// layer are agent-agnostic.
+// Codex runs its JSON-RPC `app-server` (one process per session, see codex-app-server.mjs);
+// more CLI agents plug in here (profile + session driver).
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -19,7 +18,7 @@ export function cliAgentPaths() {
 }
 
 // Default `/home/qunikin` (0.5.3 contract) with a home fallback; an explicit invalid directory
-// is a startup error, exactly like the previous Codex runner cwd handling.
+// is a startup error.
 export function resolveCliCwd(raw) {
   const explicit = raw !== undefined && raw !== null && String(raw).trim() !== '';
   const candidate = explicit ? String(raw).trim() : DEFAULT_CODEX_CWD;

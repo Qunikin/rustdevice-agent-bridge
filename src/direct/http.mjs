@@ -144,8 +144,8 @@ export async function handleHttp(state, req, res) {
     sendText(res, 404, 'Not found');
     return;
   }
-  // Multi-agent routing: `/dsh/<id>/codex[/...]` is bridge-served (page + API); every other path
-  // stays on the legacy DSH proxy. The Codex namespace never reaches DSH.
+  // Multi-agent routing: `/dsh/<id>/codex[/...]` is bridge-served (API); every other path stays
+  // on the legacy DSH proxy. The Codex namespace never reaches DSH.
   const codexRoute = matchCodexPath(`${rest}${search}`);
   const setCookie = auth.query ? directCookie(state.token, canonicalPrefix) : null;
   if (
@@ -154,7 +154,7 @@ export async function handleHttp(state, req, res) {
   ) {
     // Exchange the direct token for an HttpOnly cookie scoped to this device's path and redirect
     // to the clean URL, mirroring the hub's token-to-cookie handoff. `/codex` is canonicalised to
-    // `/codex/` so the page's relative API URLs resolve correctly.
+    // `/codex/` so relative API URLs resolve against the agent path.
     const target = codexRoute && codexRoute.bare
       ? `${canonicalPrefix}/codex/${search}`
       : `${canonicalPrefix}${rest || '/'}${search}`;
