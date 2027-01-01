@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RustDevice agent bridge (entry point; modules live in bridge/, direct/ and agents/).
 //
-// Connects outbound to the RustDevice 21122 hub as a `dsh` agent and relays the local DeepSeek
+// Connects outbound to the RustDevice 2120 hub as a `dsh` agent and relays the local DeepSeek
 // Harness web UI over that connection. Under the same `/dsh/<device-id>/` relay namespace it also
 // serves a small Codex task page at `/dsh/<device-id>/codex/` (`codex exec`, single job, streamed
 // output); every other path stays on the legacy DSH proxy. It is deliberately dependency-free so an

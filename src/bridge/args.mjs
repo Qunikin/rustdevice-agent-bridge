@@ -9,7 +9,7 @@ function usage() {
   console.log(`rustdevice-agent-bridge ${VERSION}
 
 Expose a local DeepSeek Harness web UI and headless CLI agent chat sessions (Codex today) through
-a RustDevice 21122 hub, optionally with an additional direct listener for controllers on the same
+a RustDevice 2120 hub, optionally with an additional direct listener for controllers on the same
 LAN/Tailscale network.
 
 Routing under /dsh/<device-id>/ (hub or direct listener):
@@ -24,7 +24,7 @@ USAGE:
   node src/bridge.mjs --hub <url> --token <hub-token> --device-id <id> [options]
 
 OPTIONS:
-  --hub <url>          Hub URL, e.g. http://192.168.1.10:21122 (required)
+  --hub <url>          Hub URL, e.g. http://192.168.1.10:2120 (required)
   --token <secret>     Hub shared token (required unless the hub runs without a token)
   --device-id <id>     Device ID registered on the hub (default: local hostname or DSH device)
   --name <name>        Display name registered on the hub

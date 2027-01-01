@@ -11,6 +11,7 @@ Host-side supervisor for RustDevice agent auto-attach (managed DSH + bridge, opt
 USAGE:
   node src/agent-host.mjs [--config <path>] [options]
   node src/agent-host.mjs --init-config [--config <path>] [--force]
+  node src/agent-host.mjs --auto-config [--config <path>]
   node src/agent-host.mjs --status [--state-file <path>]
   node src/agent-host.mjs --once [--config <path>] [--external-port <port>]
 
@@ -39,13 +40,18 @@ OPTIONS:
   --name <name>          Override config name
   --hub-token-stdin      Read the hub token from one stdin line (overrides config token)
   --init-config          Write a 0600 config template (never prints tokens)
+  --auto-config          Generate the config from the RustDevice client options (ID server
+                         host on port 2120; hub token = explicit rustdevice-dsh-token or the
+                         RustDesk server \`key\`; device id from \`rustdevice --get-id\`; name from
+                         the hostname or RUSTDEVICE_AGENT_NAME), or refresh a config this
+                         command generated earlier. Never overwrites a manual config.
   --status               Print the current state file and exit
   --once                 Probe the external DSH once, write state and exit (no children)
   --force                With --init-config, overwrite an existing config
   -h, --help             Show this help
 
 Config ($XDG_CONFIG_HOME/rustdevice/dsh-agent.json, 0600):
-  { "hubUrl": "http://<hub>:21122", "hubToken": "<secret>", "deviceId": "<id>",
+  { "hubUrl": "http://<hub>:2120", "hubToken": "<secret>", "deviceId": "<id>",
     "name": "<display name>", "port": null, "mode": "managed",
     "dshCommand": "dsh", "dshHome": null, "directListen": "auto", "externalPort": 3080,
     "dshRetryMs": 10000 }
@@ -99,6 +105,7 @@ export function parseArgs(argv) {
     codexBin: null,
     hubTokenStdin: false,
     initConfig: false,
+    autoConfig: false,
     status: false,
     once: false,
     force: false,
@@ -184,6 +191,9 @@ export function parseArgs(argv) {
         break;
       case '--init-config':
         args.initConfig = true;
+        break;
+      case '--auto-config':
+        args.autoConfig = true;
         break;
       case '--status':
         args.status = true;

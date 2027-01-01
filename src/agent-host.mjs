@@ -22,7 +22,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from './agent/args.mjs';
 import { AGENT_VERSION } from './agent/constants.mjs';
-import { loadConfig, pathsFor, writeInitConfig } from './agent/config.mjs';
+import { loadConfig, pathsFor, writeAutoConfig, writeInitConfig } from './agent/config.mjs';
 import { log, logError, redact, sanitizeError } from './agent/log.mjs';
 import { runOnce } from './agent/once.mjs';
 import { AgentHost } from './agent/supervisor.mjs';
@@ -34,6 +34,14 @@ async function main() {
   } catch (error) {
     logError(error instanceof Error ? error.message : String(error));
     process.exit(2);
+  }
+  if (args.autoConfig) {
+    try {
+      process.exit(writeAutoConfig(args));
+    } catch (error) {
+      logError(`cannot auto-configure: ${sanitizeError(error?.message)}`);
+      process.exit(1);
+    }
   }
   if (args.initConfig) {
     try {

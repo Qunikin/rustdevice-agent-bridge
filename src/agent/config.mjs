@@ -1,8 +1,9 @@
 // Agent-host configuration: XDG paths, read-only RustDevice_local.toml fallback, validation,
 // secret stdin input and the 0600 `--init-config` template.
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, hostname } from 'node:os';
+import { dirname, join } from 'node:path';
 import process from 'node:process';
 import {
   DEFAULT_EXTERNAL_PORT,
@@ -22,6 +23,7 @@ export function pathsFor(args) {
   return {
     config: args.config || join(configDir, 'dsh-agent.json'),
     clientConfig: join(configDir, 'RustDevice_local.toml'),
+    clientKeyConfig: join(configDir, 'RustDevice2.toml'),
     stateFile: args.stateFile || join(stateDir, 'dsh-agent-state.json'),
     capabilitiesFile:
       args.capabilitiesFile ||
@@ -34,8 +36,10 @@ export function pathsFor(args) {
   };
 }
 
-// Read-only fallback for hosts that already configured the RustDevice DSH relay in the client.
-function readClientHubOptions(path) {
+// Read the string options under `[options]` from a RustDevice TOML config, read-only. Both
+// RustDevice_local.toml (client-local options) and RustDevice2.toml (deployment options such as
+// the RustDesk server public key) use this shape. Only the keys we need are consumed.
+export function readTomlOptions(path) {
   const result = {};
   if (!existsSync(path)) return result;
   let inOptions = false;
@@ -53,13 +57,127 @@ function readClientHubOptions(path) {
       continue;
     }
     if (!inOptions) continue;
-    const match = /^(rustdevice-dsh-hub|rustdevice-dsh-token)\s*=\s*(['"])(.*)\2\s*$/.exec(line);
+    const match = /^("?)([A-Za-z0-9_.-]+)\1\s*=\s*(['"])(.*)\3\s*$/.exec(line);
     if (!match) continue;
-    if (match[1] === 'rustdevice-dsh-hub') result.hubUrl = match[3];
-    else result.hubToken = match[3];
+    result[match[2]] = match[4];
   }
   return result;
 }
+
+function hostOf(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value || /\s/.test(value)) return '';
+  const candidate = value.includes('://') ? value : `http://${value}`;
+  try {
+    let host = new URL(candidate).hostname;
+    if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+    return host;
+  } catch (_) {
+    return '';
+  }
+}
+
+// Same derivation as the RustDevice client: the hub is the ID/relay server host on port 2120.
+// Only the host is used; an explicit port in the server option is the RustDesk server port.
+export function hubFromServer(raw) {
+  const host = hostOf(raw);
+  if (!host) return '';
+  const urlHost = host.includes(':') ? `[${host}]` : host;
+  return `http://${urlHost}:2120`;
+}
+
+function normalizeLegacyHub(raw) {
+  let value = String(raw ?? '').trim();
+  if (!value) return '';
+  if (!value.includes('://')) value = `http://${value}`;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) return '';
+    // 0.5.9 moved the hub from 21122 to 2120; migrate a stale stored hub URL like the client.
+    if (url.port === '21122') url.port = '2120';
+    return url.toString().replace(/\/+$/, '');
+  } catch (_) {
+    return '';
+  }
+}
+
+// Read-only derivation of the host connection from the RustDevice client's own configuration:
+// hub URL from the ID/relay server option (legacy rustdevice-dsh-hub only as a fallback), and the
+// hub credential from rustdevice-dsh-token when present, otherwise the RustDesk server `key`
+// (which the hub accepts as an alternate Bearer). Never prints or returns the key to logs.
+export function readClientConnection(paths) {
+  const local = readTomlOptions(paths.clientConfig);
+  const deployment = readTomlOptions(
+    paths.clientKeyConfig || join(dirname(paths.clientConfig), 'RustDevice2.toml'),
+  );
+  const serverBase =
+    local['rustdevice-server-base'] ||
+    local['custom-rendezvous-server'] ||
+    deployment['custom-rendezvous-server'] ||
+    local['relay-server'] ||
+    deployment['relay-server'] ||
+    '';
+  let hubUrl = hubFromServer(serverBase);
+  if (!hubUrl) {
+    hubUrl = normalizeLegacyHub(
+      local['rustdevice-dsh-hub'] || deployment['rustdevice-dsh-hub'] || '',
+    );
+  }
+  const explicitToken = String(
+    local['rustdevice-dsh-token'] || deployment['rustdevice-dsh-token'] || '',
+  ).trim();
+  const serverKey = String(local.key || deployment.key || '').trim();
+  const hubToken = explicitToken || serverKey;
+  return {
+    hubUrl,
+    hubToken,
+    serverKey,
+    tokenSource: explicitToken ? 'explicit-token' : serverKey ? 'rustdesk-key' : 'none',
+  };
+}
+
+// Local device id reported by the RustDevice core. `rustdevice --get-id` talks to the running
+// service; if the binary is missing or the service is not up yet, fall back to the hostname.
+export function readRustDeviceId() {
+  const bin = process.env.RUSTDEVICE_BIN || 'rustdevice';
+  try {
+    const result = spawnSync(bin, ['--get-id'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (result.error || result.status !== 0) return '';
+    const line =
+      String(result.stdout || '')
+        .split(/\r?\n/)
+        .map((value) => value.trim())
+        .filter(Boolean)
+        .pop() || '';
+    if (!line || line.length > 128 || /[\s\p{Cc}]/u.test(line)) return '';
+    return line;
+  } catch (_) {
+    return '';
+  }
+}
+
+export function autoDeviceName() {
+  const override = String(process.env.RUSTDEVICE_AGENT_NAME || '').trim();
+  if (override && override.length <= 128) return override;
+  return safeHostname();
+}
+
+const AUTO_CONFIG_TEMPLATE = {
+  port: null,
+  mode: 'managed',
+  dshCommand: 'dsh',
+  dshHome: null,
+  directListen: 'auto',
+  externalPort: DEFAULT_EXTERNAL_PORT,
+  dshRetryMs: DSH_MISSING_RETRY_MS,
+  agents: 'auto',
+  codexBin: 'codex',
+  codexCwd: null,
+};
 
 function validateHubUrl(raw) {
   let parsed;
@@ -163,15 +281,17 @@ export async function loadConfig(args) {
     }
     source = paths.config;
   } else if (!args.config) {
-    const fallback = readClientHubOptions(paths.clientConfig);
+    // Read-only fallback for hosts that have not generated an agent config yet: derive the
+    // connection from the RustDevice client options (server base + RustDesk key).
+    const fallback = readClientConnection(paths);
     if (fallback.hubUrl) {
       raw = {
         hubUrl: fallback.hubUrl,
         hubToken: fallback.hubToken ?? '',
-        deviceId: safeHostname(),
-        name: safeHostname(),
+        deviceId: readRustDeviceId() || safeHostname(),
+        name: autoDeviceName(),
       };
-      source = `${paths.clientConfig} [options]`;
+      source = `RustDevice client options (${paths.clientConfig}, ${paths.clientKeyConfig})`;
     }
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -223,6 +343,78 @@ export async function loadConfig(args) {
     codexCwd,
     hostScript: paths.hostScript,
   };
+}
+
+// `--auto-config`: create the agent config from the RustDevice client options, or refresh the
+// non-secret connection fields of a config this command generated earlier. A config without
+// `autoGenerated: true` is never overwritten (existing manual/host-specific configuration stays).
+// Returns a process exit code; secrets are never printed.
+export function writeAutoConfig(args = {}) {
+  const paths = pathsFor(args);
+  const connection = readClientConnection(paths);
+  addSecret(connection.hubToken);
+  const deviceId = readRustDeviceId() || safeHostname();
+  const name = autoDeviceName();
+  if (existsSync(paths.config)) {
+    let existing;
+    try {
+      existing = JSON.parse(readFileSync(paths.config, 'utf8'));
+    } catch (error) {
+      logError(`cannot read config ${paths.config}: ${error instanceof Error ? error.message : 'invalid JSON'}`);
+      return 1;
+    }
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      logError(`cannot use config ${paths.config}: expected a JSON object`);
+      return 1;
+    }
+    if (existing.autoGenerated !== true) {
+      console.log(`config already exists: ${paths.config} (left unchanged)`);
+      return 0;
+    }
+    let changed = false;
+    for (const [key, value] of [
+      ['hubUrl', connection.hubUrl],
+      ['hubToken', connection.hubToken],
+      ['deviceId', deviceId],
+      ['name', name],
+    ]) {
+      if (value && existing[key] !== value) {
+        existing[key] = value;
+        changed = true;
+      }
+    }
+    if (!changed) {
+      console.log(`auto config up to date: ${paths.config}`);
+      return 0;
+    }
+    writeFile0600(paths.config, `${JSON.stringify(existing, null, 2)}\n`);
+    console.log(
+      `auto config refreshed (0600): ${paths.config} hub=${existing.hubUrl} device=${existing.deviceId} token=${connection.tokenSource}`,
+    );
+    return 0;
+  }
+  if (!connection.hubUrl) {
+    logError(
+      'cannot auto-configure: no RustDevice ID/relay server found; configure the RustDevice server address first',
+    );
+    return 1;
+  }
+  const config = {
+    hubUrl: connection.hubUrl,
+    hubToken: connection.hubToken,
+    deviceId,
+    name,
+    ...AUTO_CONFIG_TEMPLATE,
+    autoGenerated: true,
+  };
+  writeFile0600(paths.config, `${JSON.stringify(config, null, 2)}\n`);
+  console.log(
+    `auto config written (0600): ${paths.config} hub=${config.hubUrl} device=${deviceId} token=${connection.tokenSource}`,
+  );
+  if (connection.tokenSource === 'none') {
+    logError('warning: no RustDesk server key found; the hub may require an explicit token');
+  }
+  return 0;
 }
 
 export function writeInitConfig(args) {

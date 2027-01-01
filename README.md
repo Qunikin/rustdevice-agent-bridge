@@ -2,11 +2,11 @@
 
 `rustdevice-agent-bridge` (renamed from `rustdevice-dsh-bridge` in 0.5.3) is a dependency-free Node
 project that lets a controller open the **DeepSeek Harness web UI** and a minimal **Codex** task page
-of another device through the RustDevice 21122 hub. It is the agent leg of the delegated-control
+of another device through the RustDevice 2120 hub. It is the agent leg of the delegated-control
 architecture requested for RustDevice. Current version: **0.4.0** (ships with RustDevice 0.5.0-beta);
 the multi-agent/Codex work targets 0.5.3 and keeps the 0.4.x CLI and relay wire format compatible.
 
-- `rustdevice-server` builds the `rustdevice-agent-server` binary, which listens on port **21122** and acts as the device hub;
+- `rustdevice-server` builds the `rustdevice-agent-server` binary, which listens on port **2120** and acts as the device hub;
 - this bridge runs next to the target device's local DSH, registers as `role=dsh` (role name unchanged
   for wire compatibility), and carries the web UI over the hub connection;
 - from 0.5.3 it also serves a bridge-owned **Codex** agent under the same relay prefix:
@@ -22,7 +22,7 @@ the multi-agent/Codex work targets 0.5.3 and keeps the 0.4.x CLI and relay wire 
   `dsh web` and this bridge, so controllers no longer need a manually copied `--dsh-url`/token
   (managed same-profile DSH, token passed only over stdin, status reported to `/api/dsh`);
 - the RustDevice client (or any authenticated browser) opens
-  `http://<hub>:21122/dsh/<device-id>/` to see the remote DSH UI, `.../codex/` for Codex, or talks
+  `http://<hub>:2120/dsh/<device-id>/` to see the remote DSH UI, `.../codex/` for Codex, or talks
   to the direct listener when the controller can reach the host directly.
 
 `rustdevice-agent-bridge/` is its own git repository with a `.gitignore` for Node/runtime output; release files, if any, are collected in the workspace-level `dist/`.
@@ -139,9 +139,9 @@ are proxied exactly as before, on the hub relay and on the direct listener.
 
 ```bash
 # Codex through the hub (cookie from the /dsh/<id>/ relay, or Bearer)
-curl -s -X POST 'http://127.0.0.1:21122/dsh/<device-id>/codex/api/run' \
+curl -s -X POST 'http://127.0.0.1:2120/dsh/<device-id>/codex/api/run' \
   -H 'content-type: application/json' -d '{"prompt":"只回复数字：1+1 等于几？"}'
-curl -s 'http://127.0.0.1:21122/dsh/<device-id>/codex/api/status?offset=0'
+curl -s 'http://127.0.0.1:2120/dsh/<device-id>/codex/api/status?offset=0'
 # Codex on the direct listener: http://<host>:21123/dsh/<device-id>/codex/
 ```
 
@@ -180,17 +180,17 @@ The hub first (built with `cargo build --release --bin rustdevice-agent-server` 
 ```bash
 # Option A: attach to an existing DSH process using the startup URL it printed
 node src/bridge.mjs \
-  --hub http://192.168.1.10:21122 --token 'hub-secret' \
+  --hub http://192.168.1.10:2120 --token 'hub-secret' \
   --device-id '100100100' --name 'Studio Mac' \
   --dsh-url 'http://127.0.0.1:3080/?token=...'
 
 # Option B: let the bridge own DSH (it prints and captures the URL itself)
 node src/bridge.mjs \
-  --hub http://192.168.1.10:21122 --token 'hub-secret' \
+  --hub http://192.168.1.10:2120 --token 'hub-secret' \
   --device-id '100100100' --name 'Studio Mac' --spawn-dsh
 
 # Option C: DSH launch token separately
-node src/bridge.mjs --hub http://127.0.0.1:21122 --token 'hub-secret' \
+node src/bridge.mjs --hub http://127.0.0.1:2120 --token 'hub-secret' \
   --device-id 100100100 --dsh-token '<launch-token>'
 ```
 
@@ -205,7 +205,7 @@ zero-argument setup, run the Node supervisor instead of `bridge.mjs` directly:
 
 ```bash
 # write a 0600 config template (hubToken empty; then fill it in or pass --hub-token-stdin)
-node src/agent-host.mjs --init-config --hub-url http://127.0.0.1:21122 --device-id 169497156 --name 'Ubuntu'
+node src/agent-host.mjs --init-config --hub-url http://127.0.0.1:2120 --device-id 169497156 --name 'Ubuntu'
 
 # manage a local `dsh web` + bridge (default: real ~/.dsh, same profile as an existing 3080)
 node src/agent-host.mjs --hub-token-stdin < /run/secrets/dsh-agent-hub-token
@@ -213,6 +213,10 @@ node src/agent-host.mjs --hub-token-stdin < /run/secrets/dsh-agent-hub-token
 # inspect state without secrets; or probe an existing external DSH once
 node src/agent-host.mjs --status
 node src/agent-host.mjs --once --external-port 3080
+
+# generate/refresh the config from the RustDevice client's own server + key options
+# (ID/relay server on port 2120; RustDesk server public key as the automatic hub credential)
+node src/agent-host.mjs --auto-config
 ```
 
 - **Modes**: `managed` (default) spawns `dsh web --no-open --host 127.0.0.1 --port 0` and this bridge,
@@ -263,11 +267,37 @@ node src/agent-host.mjs --once --external-port 3080
   re-probes Codex live and recomputes DSH state from the state file. DSH state mapping stays
   managed/external/offline. The old bin names `rustdevice-dsh-bridge` / `rustdevice-dsh-agent`
   remain as aliases of the renamed `rustdevice-agent-bridge` / `rustdevice-agent` bins.
-- **Not provided**: no systemd unit/installer yet (run it under your own supervisor/user service);
-  no process takeover of an existing 3080 (use `external` detection or restart with managed mode
-  after confirming); no automatic DSH installation. `package.json` now declares
-  `rustdevice-agent-bridge` and `rustdevice-agent` bins (`node src/agent-host.mjs` / `npm run
-  agent`) plus the legacy aliases; packaging is still manual (no installer/service unit).
+- **Automatic host configuration (`--auto-config`)**: reads the RustDevice client's own options and
+  writes `~/.config/rustdevice/dsh-agent.json` (0600) when it is missing, so a host needs no manual
+  hub address or token:
+  - hub URL: the RustDevice ID/relay server option (`rustdevice-server-base`, else
+    `custom-rendezvous-server`) on port **2120**; the legacy `rustdevice-dsh-hub` is only a fallback
+    (21122 is migrated to 2120);
+  - hub credential: explicit `rustdevice-dsh-token` when present, otherwise the RustDesk server
+    `key` option (the deployment public key, which the hub accepts as an alternate Bearer; no
+    secret is hardcoded and nothing is printed);
+  - device id: `rustdevice --get-id` when available, else the hostname; display name: hostname (or
+    `RUSTDEVICE_AGENT_NAME`);
+  - defaults: `mode=managed`, `agents=auto`, `directListen=auto`, plus `autoGenerated: true`.
+  Configs created this way are refreshed on each launcher start when the server host/key/device id
+  changes (unknown/extra fields are preserved). A config without `autoGenerated: true` is never
+  touched, so host-specific manual configuration stays authoritative. The RustDesk server public
+  key is shared by every client, so key-based hub auth is a deployment credential like the shared
+  hub token; see `rustdevice-server/docs/agent-server.md` for the security tradeoff and
+  `--no-key-auth`.
+- **Packaged startup**: the DEB stages `src/`, `package.json` and this README under
+  `/usr/share/rustdevice/agent-bridge/`, the launcher
+  `/usr/share/rustdevice/scripts/rustdevice-agent-host.sh`, and the user unit
+  `/usr/lib/systemd/user/rustdevice-agent-host.service`. The launcher locates Node.js >= 22
+  (system, nvm, fnm, volta; override with `RUSTDEVICE_NODE`), runs `--auto-config`, then executes
+  the agent host from `$HOME`; the unit restarts on failure. Node.js and the `dsh` command are
+  runtime prerequisites and are not bundled. Install/enable the user unit (postinst integration)
+  with `systemctl --global enable rustdevice-agent-host.service`, then start it in the desktop
+  session (`systemctl --user start rustdevice-agent-host.service`).
+- **Not provided**: no process takeover of an existing 3080 (use `external` detection or restart
+  with managed mode after confirming); no automatic DSH or Node.js installation; the agent bridge
+  never installs Sunshine. `package.json` declares `rustdevice-agent-bridge` and `rustdevice-agent`
+  bins (`node src/agent-host.mjs` / `npm run agent`) plus the legacy aliases.
 - **Platform note**: `host_capabilities` probing is real on Linux (Sunshine presence/systemd-user
   state, GNOME ScreenCast portal capabilities); Windows is an interface placeholder and macOS/Android
   report `unsupported` in 0.5.0. `virtual_display.available` is always false in 0.5.0 (no VDD
@@ -355,12 +385,12 @@ Security model for the direct listener:
 ## Verify
 
 ```bash
-node scripts/relay-smoke.mjs http://127.0.0.1:21122 <hub-token> <device-id>  # DSH page/asset/WS
+node scripts/relay-smoke.mjs http://127.0.0.1:2120 <hub-token> <device-id>  # DSH page/asset/WS
 # module checks for the split bridge/agent-host/direct/agents modules (no dependencies; uses a
 # fake codex script, no login or network needed):
 node --test test/
 # agent registration + delegated-control smoke test lives with the hub:
-(cd ../rustdevice-server && node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <hub-token>)
+(cd ../rustdevice-server && node scripts/agent-server-smoke.mjs ws://127.0.0.1:2120 <hub-token>)
 ```
 
 Codex checks (with a fake `codex` on PATH or `--codex-bin`; real Codex requires `codex login` /
@@ -368,7 +398,7 @@ Codex checks (with a fake `codex` on PATH or `--codex-bin`; real Codex requires 
 
 ```bash
 # page (with the relay cookie or Bearer), API run + incremental status, SSE on the direct listener
-curl -s -b 'rustdevice_dsh=<relay-cookie>' http://127.0.0.1:21122/dsh/<device-id>/codex/
+curl -s -b 'rustdevice_dsh=<relay-cookie>' http://127.0.0.1:2120/dsh/<device-id>/codex/
 curl -s -X POST http://127.0.0.1:21123/dsh/<device-id>/codex/api/run \
   -H 'content-type: application/json' -H 'authorization: Bearer <direct-token>' \
   -d '{"prompt":"只回复数字：1+1 等于几？"}'
@@ -387,13 +417,13 @@ curl -s -b 'rustdevice_dsh_direct=<direct-token>' http://127.0.0.1:21123/dsh/<de
 # WebSocket: ws://127.0.0.1:21123/dsh/<device-id>/api/remote.mux with ?token= or the cookie
 ```
 
-`GET http://127.0.0.1:21122/api/dsh` (Bearer hub token) lists each DSH bridge's optional `direct`
+`GET http://127.0.0.1:2120/api/dsh` (Bearer hub token) lists each DSH bridge's optional `direct`
 object; that is where a controller discovers the direct URLs and token. A local end-to-end check can
 use a stub DSH origin (cookie exchange on `?token=...`) plus the hub and bridge to exercise
 registration, `?token=`→cookie redirect, HTTP proxying and WebSocket relaying without touching a real
 DSH.
 
-For full UI rendering, load `http://127.0.0.1:21122/dsh/<device-id>/?token=<hub-token>` in a
+For full UI rendering, load `http://127.0.0.1:2120/dsh/<device-id>/?token=<hub-token>` in a
 browser; the hub redirects to the clean `/dsh/<device-id>/` path. In this workspace a headless
 Chrome check loaded the real DSH app (title
 `DeepSeek Harness`, visible composer and model selection, 200s on assets and `/api/*`, and an open
@@ -408,9 +438,10 @@ favicon/apple-touch icons) through without a relay cookie.
   bubble drags. The hub tracks `started`/`ended`/`failed`/`unsupported` results, exposes
   `/api/delegated` for coordinator reconnect recovery, and ends sessions when the target disconnects.
 - The RustDevice client now polls `/api/dsh`, shows agent bubbles for registered devices, and opens
-  the relay URL from the bubble in the default browser. The desktop **Settings > General** page has a
-  **RustDevice DSH relay** card for the hub URL and token. That wiring still needs end-to-end
-  verification on a built desktop client (the current environment cannot compile the full app).
+  the relay URL from the bubble in the default browser. Hub URL and auth are derived automatically
+  from the client's server options (explicit `rustdevice-dsh-token`, else the RustDesk server key);
+  there is no manual DSH relay settings card. The host bridge runs `--auto-config` from the same
+  options, so a fresh desktop and controller connect without per-device DSH configuration.
 - The hub relay is HTTP + the single DSH `/api/remote.mux` WebSocket; other DSH WebSocket endpoints
   outside that path are not relayed through the hub yet. The direct listener accepts WebSocket
   upgrades on any path under `/dsh/<id>/`, so a direct-capable client can reach additional DSH
