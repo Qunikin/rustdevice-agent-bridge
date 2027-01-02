@@ -45,7 +45,7 @@ OPTIONS:
                        Extended-display helper used for the remote screen-off action (default
                        /usr/share/rustdevice/scripts/rustdevice-extended-display.py)
   --direct-listen <spec>
-                       Direct listener: "auto" (default; 0.0.0.0:21123, ephemeral fallback when
+                       Direct listener: "auto" (default; 0.0.0.0:2121, ephemeral fallback when
                        busy), "off", or host:port
   --direct-advertise <hosts>
                        Additional host/IP(s) to advertise for direct access; repeatable or

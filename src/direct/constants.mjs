@@ -1,7 +1,7 @@
 // Direct-listener constants shared by auth, HTTP proxy, WebSocket relay and server startup.
 export const COOKIE = 'rustdevice_dsh_direct';
 export const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-export const DEFAULT_PORT = 21123;
+export const DEFAULT_PORT = 2121;
 export const MAX_BODY = 32 * 1024 * 1024;
 export const MAX_WS_MESSAGE = 8 * 1024 * 1024;
 export const MAX_SOCKET_BUFFER = 16 * 1024 * 1024;

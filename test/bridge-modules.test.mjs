@@ -123,11 +123,12 @@ test('entry modules keep their documented compatibility exports', () => {
 });
 
 test('direct/auth: parseListen accepts auto/off/host:port and rejects malformed specs', () => {
-  assert.deepEqual(parseListen('auto'), { host: '0.0.0.0', port: 21123, fallbackPort: true });
+  assert.deepEqual(parseListen('auto'), { host: '0.0.0.0', port: 2121, fallbackPort: true });
   assert.equal(parseListen('off'), null);
   assert.equal(parseListen('false'), null);
   assert.equal(parseListen('0'), null);
   assert.deepEqual(parseListen('127.0.0.1:0'), { host: '127.0.0.1', port: 0, fallbackPort: false });
+  // An explicit host:port, including the former default 21123, stays valid.
   assert.deepEqual(parseListen('[::1]:21123'), { host: '::1', port: 21123, fallbackPort: false });
   assert.throws(() => parseListen('nonsense'), /invalid --direct-listen/);
   assert.throws(() => parseListen('bad host:1'), /host must not contain whitespace or slashes/);

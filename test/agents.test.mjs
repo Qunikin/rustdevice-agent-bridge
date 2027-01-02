@@ -235,11 +235,11 @@ test('agents/codex runner: streams stdout+stderr, supports offsets, busy, stop, 
 });
 
 test('bridge register payload: agents list with live DSH state, direct field unchanged, catalog/no-codex', () => {
-  const direct = { hosts: ['127.0.0.1'], port: 21123, token: 'd'.repeat(24) };
+  const direct = { hosts: ['127.0.0.1'], port: 2121, token: 'd'.repeat(24) };
   const baseArgs = { spawnDsh: true, agentStatusFile: null, noCodex: false, agentsCatalog: null };
   const managed = registerPayload(baseArgs, direct, { available: true });
   assert.equal(managed.type, 'register');
-  assert.deepEqual(managed.direct, { hosts: ['127.0.0.1'], port: 21123, token: 'd'.repeat(24) });
+  assert.deepEqual(managed.direct, { hosts: ['127.0.0.1'], port: 2121, token: 'd'.repeat(24) });
   assert.deepEqual(managed.agents, [
     { id: 'dsh', name: 'DeepSeek Harness', kind: 'dsh', state: 'managed', path: '' },
     { id: 'codex', name: 'Codex', kind: 'codex', state: 'available', path: 'codex/' },

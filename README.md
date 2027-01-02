@@ -16,7 +16,7 @@ the multi-agent/Codex work targets 0.5.3 and keeps the 0.4.x CLI and relay wire 
 - it advertises the agents it hosts in the hub `register` message (`agents: [...]`), and the hub
   exposes that list on `GET /api/dsh` / `GET /api/agents` for the multi-agent picker;
 - optionally, it also serves a token-protected **direct listener** on the LAN/Tailscale
-  (`--direct-listen`, default `0.0.0.0:21123`) and advertises it to the hub, which publishes the
+  (`--direct-listen`, default `0.0.0.0:2121`) and advertises it to the hub, which publishes the
   candidate URLs and token through `GET /api/dsh`;
 - from 0.4.3, an optional **managed agent host** (`src/agent-host.mjs`) can supervise a local
   `dsh web` and this bridge, so controllers no longer need a manually copied `--dsh-url`/token
@@ -45,7 +45,7 @@ its launch URL) can obtain the browser cookie itself without modifying the DSH p
    redirects to the clean `/dsh/<id>/` URL. Browser cookies and the DSH launch token are never
    forwarded to each other.
 5. If the direct listener is enabled, the bridge sends
-   `{"type":"register","direct":{"hosts":["..."],"port":21123,"token":"..."},"agents":[...]}` immediately
+   `{"type":"register","direct":{"hosts":["..."],"port":2121,"token":"..."},"agents":[...]}` immediately
    after every hub WebSocket open (including reconnects); when the direct listener is disabled or
    could not bind, it sends `"direct":null` instead so the hub clears any stale advertisement. The
    `agents` array is described in [Multi-agent routing and `agents`](#multi-agent-routing-and-agents);
@@ -142,7 +142,7 @@ are proxied exactly as before, on the hub relay and on the direct listener.
 curl -s -X POST 'http://127.0.0.1:2120/dsh/<device-id>/codex/api/run' \
   -H 'content-type: application/json' -d '{"prompt":"只回复数字：1+1 等于几？"}'
 curl -s 'http://127.0.0.1:2120/dsh/<device-id>/codex/api/status?offset=0'
-# Codex on the direct listener: http://<host>:21123/dsh/<device-id>/codex/
+# Codex on the direct listener: http://<host>:2121/dsh/<device-id>/codex/
 ```
 
 ## Source layout
@@ -308,16 +308,17 @@ node src/agent-host.mjs --auto-config
 
 ## Direct listener (LAN/Tailscale P2P)
 
-The direct listener is **on by default** (`--direct-listen auto`): it binds `0.0.0.0:21123`, and if
-21123 is already in use it retries on an ephemeral port and logs the port and URLs it ended up with.
-Use the options below to restrict or disable it:
+The direct listener is **on by default** (`--direct-listen auto`): it binds `0.0.0.0:2121`, and if
+2121 is already in use it retries on an ephemeral port and logs the port and URLs it ended up with.
+An explicit `host:port` is always honored, including the former default `21123`. Use the options
+below to restrict or disable it:
 
 ```bash
 # Disable the direct listener entirely (the hub relay keeps working; hub discovery is cleared)
 node src/bridge.mjs ... --direct-listen off
 
 # Bind only a specific interface; only that bind host is auto-advertised (plus any --direct-advertise)
-node src/bridge.mjs ... --direct-listen 127.0.0.1:21123
+node src/bridge.mjs ... --direct-listen 127.0.0.1:2121
 
 # Advertise explicit hosts instead of relying on auto-detection (repeatable or comma-separated;
 # raw IPv6 addresses are fine and are bracketed by the hub when it builds URLs)
@@ -363,7 +364,7 @@ How the pieces fit:
 Security model for the direct listener:
 
 - It is **plain HTTP/WebSocket** (no TLS). Use it only on a trusted LAN, Tailscale/WireGuard, or a
-  TLS-terminating tunnel; do not expose port 21123 to the public internet.
+  TLS-terminating tunnel; do not expose port 2121 to the public internet.
 - Binding `0.0.0.0` means every interface is reachable; `/health` is public and the DSH relay paths
   require the per-run token (as query token, HttpOnly cookie, or `Bearer`). Use
   `--direct-listen 127.0.0.1:<port>` or a private-interface IP to narrow exposure (only that bind
@@ -399,22 +400,22 @@ Codex checks (with a fake `codex` on PATH or `--codex-bin`; real Codex requires 
 ```bash
 # page (with the relay cookie or Bearer), API run + incremental status, SSE on the direct listener
 curl -s -b 'rustdevice_dsh=<relay-cookie>' http://127.0.0.1:2120/dsh/<device-id>/codex/
-curl -s -X POST http://127.0.0.1:21123/dsh/<device-id>/codex/api/run \
+curl -s -X POST http://127.0.0.1:2121/dsh/<device-id>/codex/api/run \
   -H 'content-type: application/json' -H 'authorization: Bearer <direct-token>' \
   -d '{"prompt":"只回复数字：1+1 等于几？"}'
-curl -s 'http://127.0.0.1:21123/dsh/<device-id>/codex/api/status?offset=0'
-curl -sN 'http://127.0.0.1:21123/dsh/<device-id>/codex/api/stream?offset=0'
+curl -s 'http://127.0.0.1:2121/dsh/<device-id>/codex/api/status?offset=0'
+curl -sN 'http://127.0.0.1:2121/dsh/<device-id>/codex/api/stream?offset=0'
 ```
 
 Direct listener checks (use the direct token from `GET /api/dsh`, never a real token in docs):
 
 ```bash
-curl -s http://127.0.0.1:21123/health                                             # 200 JSON, no auth
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:21123/dsh/<device-id>/  # 401 without auth
-curl -si 'http://127.0.0.1:21123/dsh/<device-id>/?token=<direct-token>'            # 302 + Set-Cookie, clean Location
+curl -s http://127.0.0.1:2121/health                                             # 200 JSON, no auth
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:2121/dsh/<device-id>/  # 401 without auth
+curl -si 'http://127.0.0.1:2121/dsh/<device-id>/?token=<direct-token>'            # 302 + Set-Cookie, clean Location
 # With the issued rustdevice_dsh_direct cookie:
-curl -s -b 'rustdevice_dsh_direct=<direct-token>' http://127.0.0.1:21123/dsh/<device-id>/  # page
-# WebSocket: ws://127.0.0.1:21123/dsh/<device-id>/api/remote.mux with ?token= or the cookie
+curl -s -b 'rustdevice_dsh_direct=<direct-token>' http://127.0.0.1:2121/dsh/<device-id>/  # page
+# WebSocket: ws://127.0.0.1:2121/dsh/<device-id>/api/remote.mux with ?token= or the cookie
 ```
 
 `GET http://127.0.0.1:2120/api/dsh` (Bearer hub token) lists each DSH bridge's optional `direct`
@@ -447,7 +448,7 @@ favicon/apple-touch icons) through without a relay cookie.
   upgrades on any path under `/dsh/<id>/`, so a direct-capable client can reach additional DSH
   WebSocket endpoints when it uses the direct URL.
 - Direct traffic is plain HTTP/WebSocket and the direct listener is **enabled by default** on
-  `0.0.0.0:21123`. Disable it with `--direct-listen off`, bind it to a private interface, or keep
+  `0.0.0.0:2121`. Disable it with `--direct-listen off`, bind it to a private interface, or keep
   the network on trusted LAN/Tailscale/WireGuard. The direct token is only as private as `/api/dsh`
   and the hub link; run the hub with a token and put untrusted hub links behind TLS/VPN.
 - In-flight request bodies are buffered and base64-encoded over the agent socket; on the direct
